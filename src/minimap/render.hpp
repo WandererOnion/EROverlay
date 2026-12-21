@@ -25,6 +25,7 @@ private:
     void selectPreset(size_t index);
     void drawRecipe(const IconRecipe *recipe, Point center, float scale, float angle = 0);
     void drawPlayerMarker(const PlayerMarkerInfo &marker, Point center, float scale);
+    void drawCoopPlayer(Point center, float facingX, float facingY);
     void drawTile(const TileView &tile, Point player, float cosMap, float sinMap);
     void renderContent(const MapSnapshot &snapshot);
     void composite(float alpha);
@@ -45,6 +46,7 @@ private:
     int landmarksKey_ = 0;
     bool showLandmarks_ = true;
     bool showOthers_ = false;
+    bool showCoopPlayers_ = true;
     std::vector<Preset> presets_;
     size_t currentScaleIndex_ = 0;
 
