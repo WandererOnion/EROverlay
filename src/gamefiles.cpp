@@ -44,12 +44,12 @@ static_assert(sizeof(WorldChrPlayerEntry) == 16);
 struct WorldChrVector4 {
     float x, y, z, w;
 };
-constexpr uintptr_t WORLD_CHR_MAN_PLAYER_SET = 0x10EE0;
-constexpr uintptr_t CHR_SET_CAPACITY = 0x10;
-constexpr uintptr_t CHR_SET_ENTRIES = 0x18;
-constexpr uintptr_t CHR_INS_BLOCK_ID = 0x30;
-constexpr uintptr_t CHR_INS_CTRL = 0x58;
-constexpr uintptr_t CHR_CTRL_PHYSICS_MODEL = 0x1B0;
+constexpr uintptr_t WORLD_CHR_MAN_PLAYER_SET = 0x10EE0; // WorldChrMan::player_chr_set
+constexpr uintptr_t CHR_SET_CAPACITY = 0x10;                // ChrSet::capacity
+constexpr uintptr_t CHR_SET_ENTRIES = 0x18;                 // ChrSet::entries
+constexpr uintptr_t CHR_INS_BLOCK_ID = 0x30;                // ChrIns::block_id
+constexpr uintptr_t CHR_INS_CTRL = 0x58;                    // ChrIns::chr_ctrl
+constexpr uintptr_t CHR_CTRL_PHYSICS_MODEL = 0x1B0;         // ChrCtrl::physics_model_matrix
 constexpr size_t WORLD_CHR_MAX_ENTRIES = 256;
 struct ReadRequest {
     const wchar_t *path;
