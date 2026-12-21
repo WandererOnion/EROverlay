@@ -161,7 +161,10 @@ const EROverlayNativeAPI *getEROverlayNativeAPI(uint32_t version) {
             return er::gD3DRenderer && er::gD3DRenderer->BeginOffscreenRegion(static_cast<er::OffscreenContext *>(offscreen), x, y, width, height);
         },
         [](uint64_t token) -> uint64_t { return er::gD3DRenderer ? er::gD3DRenderer->textureMemoryBytes(token) : 0; },
-        [](ERDisplayState *state) { return state && er::gGameFiles && er::gGameFiles->readDisplayState(*state); }
+        [](ERDisplayState *state) { return state && er::gGameFiles && er::gGameFiles->readDisplayState(*state); },
+        [](const ERMapState *mapState, ERCoopPlayerList *players) {
+            return mapState && players && er::gGameFiles && er::gGameFiles->readCoopPlayers(*mapState, *players);
+        }
     };
     return &native;
 }
