@@ -544,22 +544,30 @@ bool GameFiles::readGameLayout(ERGameLayout &layout) const {
 bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &players) {
     players = {};
     players.size = sizeof(players);
-    if (!compatible() || !std::isfinite(mapState.x) || !std::isfinite(mapState.y))
+    auto fail = [&](const char *reason) {
+        if (shouldLogCoopDiagnostic())
+            util::nativeLog("coop-player read failed: %s map=%d view=%llx\n", reason, mapState.mapId,
+                            static_cast<unsigned long long>(mapState.viewModel));
         return false;
+    };
+    if (!compatible())
+        return fail("native game bindings are not compatible");
+    if (!std::isfinite(mapState.x) || !std::isfinite(mapState.y))
+        return fail("map coordinates are not finite");
 
     uintptr_t world = 0;
     if (!impl_->resolveWorldChrMan(world))
-        return false;
+        return fail("WorldChrMan singleton is not resolved");
 
     // ERMapState coordinates are already transformed into the map view's
     // coordinate space. Read the same view converter scale so Havok metre
     // offsets are transformed identically before being added to mapState.x/y.
     if (!mapState.viewModel)
-        return false;
+        return fail("map view pointer is null");
     uint64_t converterCount = 0;
     if (!readGame(mapState.viewModel + MAP_VIEW_CONVERTER_COUNT, converterCount) ||
         !converterCount || converterCount > 8)
-        return false;
+        return fail("map view converter count is unreadable or out of range");
     const uint8_t mapArea = mapState.mapId == 10 ? 61 : 60;
     float mapScale = 0.f;
     for (uint64_t i = 0; i < converterCount; ++i) {
@@ -575,17 +583,16 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
         break;
     }
     if (!mapScale)
-        return false;
+        return fail("no valid world-map converter scale found");
 
-    // WorldChrMan::player_chr_set and its ChrSet/ChrSetEntry layout are
-    // RTTI-identified Elden Ring structures. Entries are copied before use;
-    // render code never receives a pointer into game memory.
+    // WorldChrMan::player_chr_set is a ChrSet<PlayerIns>. Entries are copied
+    // before inspection; render code never receives game-owned pointers.
     const uintptr_t set = world + WORLD_CHR_MAN_PLAYER_SET;
     uint32_t capacity = 0;
     uintptr_t entries = 0;
     if (!readGame(set + CHR_SET_CAPACITY, capacity) || !readGame(set + CHR_SET_ENTRIES, entries) ||
         !entries || !capacity || capacity > WORLD_CHR_MAX_ENTRIES)
-        return false;
+        return fail("player ChrSet capacity or entry pointer is invalid");
 
     std::array<WorldChrPlayerEntry, WORLD_CHR_MAX_ENTRIES> before{};
     std::array<WorldChrPlayerEntry, WORLD_CHR_MAX_ENTRIES> after{};
@@ -593,25 +600,30 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
     if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(entries), before.data(),
                            size_t(capacity) * sizeof(WorldChrPlayerEntry), &copied) ||
         copied != size_t(capacity) * sizeof(WorldChrPlayerEntry))
-        return false;
+        return fail("player ChrSet entry array could not be copied");
 
-    constexpr uint8_t LOAD_ACTIVE = 2;
+    // Identify the local player only. Every other live PlayerIns is eligible:
+    // there is deliberately no team/phantom filter, so invaders and duelists
+    // are retained alongside Seamless Co-op partners.
     constexpr uint8_t UPDATE_LOCAL = 0;
-    constexpr uint8_t UPDATE_REMOTE = 4;
     uintptr_t localChr = 0;
     uint32_t localBlock = UINT32_MAX;
+    uint32_t occupiedEntries = 0;
     for (size_t i = 0; i < capacity; ++i) {
         const auto &entry = before[i];
-        if (entry.chr && entry.loadStatus == LOAD_ACTIVE && entry.updateType == UPDATE_LOCAL) {
-            if (localChr && localChr != entry.chr)
-                return false;
-            localChr = entry.chr;
-            if (!readGame(entry.chr + PLAYER_INS_CURRENT_BLOCK_ID, localBlock))
-                return false;
-        }
+        if (!entry.chr)
+            continue;
+        ++occupiedEntries;
+        if (entry.updateType != UPDATE_LOCAL)
+            continue;
+        if (localChr && localChr != entry.chr)
+            return fail("player ChrSet contains multiple local entries");
+        localChr = entry.chr;
     }
-    if (!localChr || localBlock == UINT32_MAX)
-        return false;
+    if (!localChr)
+        return fail("no local PlayerIns entry in player ChrSet");
+    if (!readGame(localChr + PLAYER_INS_CURRENT_BLOCK_ID, localBlock) || localBlock == UINT32_MAX)
+        return fail("local PlayerIns current_block_id is unreadable");
     const uint8_t localArea = static_cast<uint8_t>(localBlock >> 24);
 
     auto readPhysics = [](uintptr_t chr, WorldChrVector4 &direction, WorldChrVector4 &position) {
@@ -623,19 +635,23 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
     WorldChrVector4 localDirection{}, localPosition{};
     if (!readPhysics(localChr, localDirection, localPosition) ||
         !std::isfinite(localPosition.x) || !std::isfinite(localPosition.z))
-        return false;
+        return fail("local player physics model matrix is unreadable");
 
     ERCoopPlayerList next{};
     next.size = sizeof(next);
+    uint32_t otherEntries = 0;
+    uint32_t sameAreaEntries = 0;
     for (size_t i = 0; i < capacity && next.count < ER_COOP_PLAYER_CAPACITY; ++i) {
         const auto &entry = before[i];
-        if (!entry.chr || entry.loadStatus != LOAD_ACTIVE || entry.updateType != UPDATE_REMOTE)
+        if (!entry.chr || entry.chr == localChr)
             continue;
+        ++otherEntries;
 
         uint32_t block = UINT32_MAX;
         if (!readGame(entry.chr + CHR_INS_BLOCK_ID, block) || block == UINT32_MAX ||
             static_cast<uint8_t>(block >> 24) != localArea)
             continue;
+        ++sameAreaEntries;
 
         WorldChrVector4 direction{}, position{};
         if (!readPhysics(entry.chr, direction, position) ||
@@ -644,7 +660,6 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
             continue;
 
         // Match MapConverter: X follows world X, while map Y is -world Z.
-        // The view's map scale converts Havok metre offsets into map units.
         const float mapX = mapState.x + (position.x - localPosition.x) * mapScale;
         const float mapY = mapState.y - (position.z - localPosition.z) * mapScale;
         // Characters face along model -Z; transform the facing vector to map axes.
@@ -660,25 +675,35 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
         next.players[next.count++] = {mapX, mapY, facingX, facingY};
     }
 
-    // Reject a sample taken while the player set was being rebuilt.
+    // Validate membership/layout but ignore flags and padding: those fields
+    // may change while characters are updated and are irrelevant to identity.
     copied = 0;
     if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(entries), after.data(),
                            size_t(capacity) * sizeof(WorldChrPlayerEntry), &copied) ||
-        copied != size_t(capacity) * sizeof(WorldChrPlayerEntry) ||
-        std::memcmp(before.data(), after.data(), size_t(capacity) * sizeof(WorldChrPlayerEntry)) != 0)
-        return false;
+        copied != size_t(capacity) * sizeof(WorldChrPlayerEntry))
+        return fail("player ChrSet could not be re-read after sampling");
+    for (size_t i = 0; i < capacity; ++i) {
+        if (before[i].chr != after[i].chr ||
+            before[i].loadStatus != after[i].loadStatus ||
+            before[i].updateType != after[i].updateType)
+            return fail("player ChrSet membership changed during sampling");
+    }
     uint32_t capacityAfter = 0;
     uintptr_t entriesAfter = 0;
     if (!readGame(set + CHR_SET_CAPACITY, capacityAfter) ||
         !readGame(set + CHR_SET_ENTRIES, entriesAfter) ||
         capacityAfter != capacity || entriesAfter != entries)
-        return false;
+        return fail("player ChrSet storage moved during sampling");
     {
         std::lock_guard lock(impl_->worldChrMutex);
         if (!impl_->worldChrManSlotRva || pointer(impl_->base + impl_->worldChrManSlotRva) != world)
-            return false;
+            return fail("WorldChrMan singleton changed during sampling");
     }
+
     players = next;
+    if (shouldLogCoopDiagnostic())
+        util::nativeLog("coop-player read ok: capacity=%u occupied=%u local-area=%u other=%u same-area=%u shown=%u map-scale=%.6f\n",
+                        capacity, occupiedEntries, localArea, otherEntries, sameAreaEntries, next.count, mapScale);
     return true;
 }
 } // namespace er
