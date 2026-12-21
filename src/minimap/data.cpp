@@ -280,6 +280,7 @@ bool hiddenByGame() {
 void Data::update() {
     MapSnapshot next;
     const bool showOthers = showOthers_.load(std::memory_order_relaxed);
+    const bool showCoopPlayers = showCoopPlayers_.load(std::memory_order_relaxed);
     if (hiddenByGame() || !nativeApi || !nativeApi->readMapState(&next.state)) {
         std::lock_guard lock(mutex_);
         snapshot_ = std::move(next);
@@ -287,6 +288,21 @@ void Data::update() {
     }
     auto addresses = api->getGameAddresses();
     next.valid = true;
+    if (showCoopPlayers &&
+        nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopPlayers) + sizeof(nativeApi->readCoopPlayers) &&
+        nativeApi->readCoopPlayers) {
+        ERCoopPlayerList remote{};
+        remote.size = sizeof(remote);
+        if (nativeApi->readCoopPlayers(&next.state, &remote) &&
+            remote.size >= sizeof(ERCoopPlayerList) && remote.count <= ER_COOP_PLAYER_CAPACITY) {
+            for (uint32_t i = 0; i < remote.count; ++i) {
+                const auto &player = remote.players[i];
+                if (std::isfinite(player.mapX) && std::isfinite(player.mapY) &&
+                    std::isfinite(player.facingX) && std::isfinite(player.facingY))
+                    next.coopPlayers.push_back({player.mapX, player.mapY, player.facingX, player.facingY});
+            }
+        }
+    }
     auto camera = pointer(addresses.fieldArea);
     camera = camera ? pointer(camera + 0x20) : 0;
     camera = camera ? pointer(camera + 0x18) : 0;
@@ -311,6 +327,7 @@ void Data::update() {
             next.decorationStorage_.reset();
             next.playerMarkers.clear();
             next.memoMarkers.clear();
+            next.coopPlayers.clear();
         }
         std::lock_guard lock(mutex_);
         snapshot_ = std::move(next);
