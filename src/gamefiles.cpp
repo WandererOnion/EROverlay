@@ -51,6 +51,11 @@ constexpr uintptr_t CHR_INS_BLOCK_ID = 0x30;                // ChrIns::block_id 
 constexpr uintptr_t PLAYER_INS_CURRENT_BLOCK_ID = 0x6D0;    // PlayerIns::current_block_id (local player)
 constexpr uintptr_t CHR_INS_CTRL = 0x58;                    // ChrIns::chr_ctrl
 constexpr uintptr_t CHR_CTRL_PHYSICS_MODEL = 0x1B0;         // ChrCtrl::physics_model_matrix
+constexpr uintptr_t MAP_VIEW_CONVERTER_COUNT = 0x280;
+constexpr uintptr_t MAP_VIEW_CONVERTER_BASE = 0xF8;
+constexpr uintptr_t MAP_VIEW_CONVERTER_STRIDE = 48;
+constexpr uintptr_t MAP_VIEW_CONVERTER_ORIGIN = 8;
+constexpr uintptr_t MAP_VIEW_CONVERTER_SETTINGS = 12;
 constexpr size_t WORLD_CHR_MAX_ENTRIES = 256;
 struct ReadRequest {
     const wchar_t *path;
@@ -521,6 +526,32 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
     if (!impl_->resolveWorldChrMan(world))
         return false;
 
+    // ERMapState coordinates are already transformed into the map view's
+    // coordinate space. Read the same view converter scale so Havok metre
+    // offsets are transformed identically before being added to mapState.x/y.
+    if (!mapState.viewModel)
+        return false;
+    uint64_t converterCount = 0;
+    if (!readGame(mapState.viewModel + MAP_VIEW_CONVERTER_COUNT, converterCount) ||
+        !converterCount || converterCount > 8)
+        return false;
+    const uint8_t mapArea = mapState.mapId == 10 ? 61 : 60;
+    float mapScale = 0.f;
+    for (uint64_t i = 0; i < converterCount; ++i) {
+        const uintptr_t converter = mapState.viewModel + MAP_VIEW_CONVERTER_BASE + i * MAP_VIEW_CONVERTER_STRIDE;
+        uint8_t originArea = 0;
+        float scale = 0.f;
+        if (!readGame(converter + MAP_VIEW_CONVERTER_ORIGIN + 3, originArea) || originArea != mapArea)
+            continue;
+        if (!readGame(converter + MAP_VIEW_CONVERTER_SETTINGS + 5 * sizeof(float), scale) ||
+            !std::isfinite(scale) || scale <= 0.f || scale > 10.f)
+            continue;
+        mapScale = scale;
+        break;
+    }
+    if (!mapScale)
+        return false;
+
     // WorldChrMan::player_chr_set and its ChrSet/ChrSetEntry layout are
     // RTTI-identified Elden Ring structures. Entries are copied before use;
     // render code never receives a pointer into game memory.
@@ -587,13 +618,13 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
             !std::isfinite(direction.x) || !std::isfinite(direction.z))
             continue;
 
-        // Havok and block-space displacements use the same metre scale.
-        // The minimap's second coordinate follows world-space Z.
-        const float mapX = mapState.x + position.x - localPosition.x;
-        const float mapY = mapState.y + position.z - localPosition.z;
-        // Characters face along the negative model Z axis.
+        // Match MapConverter: X follows world X, while map Y is -world Z.
+        // The view's map scale converts Havok metre offsets into map units.
+        const float mapX = mapState.x + (position.x - localPosition.x) * mapScale;
+        const float mapY = mapState.y - (position.z - localPosition.z) * mapScale;
+        // Characters face along model -Z; transform the facing vector to map axes.
         float facingX = -direction.x;
-        float facingY = -direction.z;
+        float facingY = direction.z;
         const float facingLength = std::sqrt(facingX * facingX + facingY * facingY);
         if (!std::isfinite(mapX) || !std::isfinite(mapY) ||
             std::abs(mapX) > 100000.f || std::abs(mapY) > 100000.f ||
