@@ -33,6 +33,16 @@ uintptr_t pointer(uintptr_t address) {
     uintptr_t value = 0;
     return readGame(address, value) ? value : 0;
 }
+bool shouldLogCoopDiagnostic() {
+    static std::atomic<uint64_t> last{0};
+    const uint64_t now = GetTickCount64();
+    uint64_t previous = last.load(std::memory_order_relaxed);
+    while (now >= previous + 1500) {
+        if (last.compare_exchange_weak(previous, now, std::memory_order_relaxed))
+            return true;
+    }
+    return false;
+}
 struct WorldChrPlayerEntry {
     uintptr_t chr;
     uint8_t loadStatus;
@@ -200,15 +210,23 @@ struct GameFiles::Impl {
 
             auto module = util::Module(nullptr);
             util::PeImage image({module.base().as<const uint8_t *>(), module.size()}, base);
-            const uint32_t vtable = image.vtable(".?AVWorldChrMan@CS@@");
+            // Try both RTTI spellings: the reverse-engineered type may be
+            // emitted with or without the CS namespace in a particular build.
+            uint32_t vtable = image.vtable(".?AVWorldChrMan@CS@@");
+            if (!vtable)
+                vtable = image.vtable(".?AVWorldChrMan@@");
             uint32_t dataRva = 0;
             const auto data = image.section(".data", dataRva);
-            if (!vtable || data.empty())
+            if (!vtable || data.empty()) {
+                if (shouldLogCoopDiagnostic())
+                    util::nativeLog("coop-player singleton lookup failed: vtable=%x data-size=%zu\n", vtable, data.size());
                 return false;
+            }
 
             uint32_t candidateSlot = 0;
             uintptr_t candidateObject = 0;
             bool ambiguous = false;
+            uint32_t candidateCount = 0;
             for (size_t offset = 0; offset + sizeof(uintptr_t) <= data.size(); offset += alignof(uintptr_t)) {
                 uintptr_t object = 0;
                 std::memcpy(&object, data.data() + offset, sizeof(object));
@@ -224,18 +242,22 @@ struct GameFiles::Impl {
                     break;
                 }
                 candidateObject = object;
+                ++candidateCount;
                 if (!candidateSlot)
                     candidateSlot = dataRva + static_cast<uint32_t>(offset);
             }
             // Multiple aliases to the same singleton are harmless; distinct
             // WorldChrMan instances are ambiguous and must not be guessed.
             if (!candidateSlot || ambiguous) {
-                util::nativeLog("coop-player singleton unresolved: vtable=%x ambiguous=%d\n", vtable, ambiguous);
+                if (shouldLogCoopDiagnostic())
+                    util::nativeLog("coop-player singleton unresolved: aliases=%u ambiguous=%d vtable=+%x\n",
+                                    candidateCount, ambiguous, vtable);
                 return false;
             }
             worldChrManSlotRva = candidateSlot;
             worldChrManVtableRva = vtable;
-            util::nativeLog("coop-player WorldChrMan resolved: slot=+%x vtable=+%x\\n", candidateSlot, vtable);
+            if (shouldLogCoopDiagnostic())
+                util::nativeLog("coop-player WorldChrMan resolved: slot=+%x vtable=+%x\n", candidateSlot, vtable);
         }
 
         const uintptr_t value = pointer(base + worldChrManSlotRva);
@@ -244,12 +266,15 @@ struct GameFiles::Impl {
             worldChrManSlotRva = 0;
             worldChrManVtableRva = 0;
             worldChrManRetry = now + 2000;
+            if (shouldLogCoopDiagnostic())
+                util::nativeLog("coop-player singleton slot invalid: object=%llx vtable=%llx expected=%llx\n",
+                                static_cast<unsigned long long>(value), static_cast<unsigned long long>(objectVtable),
+                                static_cast<unsigned long long>(base + worldChrManVtableRva));
             return false;
         }
         instance = value;
         return true;
     }
-
     void run() {
         auto module = util::Module(nullptr);
         util::PeImage image({module.base().as<const uint8_t *>(), module.size()}, base);
