@@ -324,8 +324,9 @@ void Renderer::drawCoopPlayer(Point center, float facingX, float facingY) {
     const float radius = std::clamp(6.0f * currentExtraPlayerScale_, 3.0f, 16.0f);
     const ImVec2 direction(facingX, facingY);
     const ImVec2 perpendicular(-facingY, facingX);
-    const ImVec2 tip(center.x + direction.x * radius, center.y + direction.y * radius);
-    const ImVec2 rear(center.x - direction.x * radius * 0.65f, center.y - direction.y * radius * 0.65f);
+    const ImVec2 anchor = ImGui::GetWindowPos() + ImVec2(center.x, center.y);
+    const ImVec2 tip(anchor.x + direction.x * radius, anchor.y + direction.y * radius);
+    const ImVec2 rear(anchor.x - direction.x * radius * 0.65f, anchor.y - direction.y * radius * 0.65f);
     const ImVec2 left(rear.x + perpendicular.x * radius * 0.62f, rear.y + perpendicular.y * radius * 0.62f);
     const ImVec2 right(rear.x - perpendicular.x * radius * 0.62f, rear.y - perpendicular.y * radius * 0.62f);
     const int alpha = std::clamp(int(currentAlpha_ * 255.f), 0, 255);
