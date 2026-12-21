@@ -43,6 +43,10 @@ struct MemoMarkerInfo {
     uint8_t icon = 0;
     uint8_t map = 0;
 };
+struct CoopPlayerInfo {
+    float x = 0, y = 0;
+    float facingX = 0, facingY = 0;
+};
 template<typename T, size_t Capacity>
 class MapMarkers {
 public:
@@ -64,6 +68,7 @@ private:
 };
 using PlayerMarkers = MapMarkers<PlayerMarkerInfo, 5>;
 using MemoMarkers = MapMarkers<MemoMarkerInfo, 100>;
+using CoopMarkers = MapMarkers<CoopPlayerInfo, ER_COOP_PLAYER_CAPACITY>;
 struct MapSnapshot {
     ERMapState state{};
     Camera camera;
@@ -73,6 +78,7 @@ struct MapSnapshot {
     std::span<const DecorationInfo> decorations;
     PlayerMarkers playerMarkers;
     MemoMarkers memoMarkers;
+    CoopMarkers coopPlayers;
 
 private:
     friend class Data;
@@ -92,6 +98,7 @@ using MapConversionCache = std::map<std::pair<uintptr_t, uint32_t>, MapConversio
 class Data {
 public:
     void setShowOthers(bool show) { showOthers_.store(show, std::memory_order_relaxed); }
+    void setShowCoopPlayers(bool show) { showCoopPlayers_.store(show, std::memory_order_relaxed); }
     void update();
     [[nodiscard]] MapSnapshot snapshot() const;
 
@@ -100,6 +107,7 @@ private:
     MapSnapshot snapshot_;
     uint64_t markerRefresh_ = 0;
     std::atomic_bool showOthers_{false};
+    std::atomic_bool showCoopPlayers_{true};
     bool collectedOthers_ = false;
     // Update-thread only: conversion trees are static within a game context.
     MapConversionCache conversions_;
