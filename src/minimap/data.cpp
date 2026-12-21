@@ -37,6 +37,20 @@ uintptr_t pointer(uintptr_t address) {
     uintptr_t value = 0;
     return read(address, value) ? value : 0;
 }
+bool shouldLogCoopUpdate() {
+    static std::atomic<uint64_t> last{0};
+    const uint64_t now = GetTickCount64();
+    uint64_t previous = last.load(std::memory_order_relaxed);
+    while (now >= previous + 1500) {
+        if (last.compare_exchange_weak(previous, now, std::memory_order_relaxed))
+            return true;
+    }
+    return false;
+}
+void logCoopUpdate(const char *message) {
+    if (shouldLogCoopUpdate() && nativeApi && nativeApi->log)
+        nativeApi->log(message);
+}
 // CSMenuMarkersSaveData reserves ten records (RVA 0x81A550), while the
 // ordinary placement path limits active numbered beacons to five (0x887440).
 constexpr size_t PLAYER_MARKER_LIMIT = 5;
@@ -288,13 +302,25 @@ void Data::update() {
     }
     auto addresses = api->getGameAddresses();
     next.valid = true;
-    if (showCoopPlayers &&
-        nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopPlayers) + sizeof(nativeApi->readCoopPlayers) &&
-        nativeApi->readCoopPlayers) {
+    if (!showCoopPlayers) {
+        logCoopUpdate("[Minimap] coop-player collection disabled by [markers] coop_players=false");
+    } else if (nativeApi->size < offsetof(EROverlayNativeAPI, readCoopPlayers) + sizeof(nativeApi->readCoopPlayers) ||
+               !nativeApi->readCoopPlayers) {
+        logCoopUpdate("[Minimap] coop-player collection skipped: native API callback is unavailable");
+    } else {
         ERCoopPlayerList remote{};
         remote.size = sizeof(remote);
-        if (nativeApi->readCoopPlayers(&next.state, &remote) &&
-            remote.size >= sizeof(ERCoopPlayerList) && remote.count <= ER_COOP_PLAYER_CAPACITY) {
+        const bool readOk = nativeApi->readCoopPlayers(&next.state, &remote);
+        if (!readOk) {
+            logCoopUpdate("[Minimap] coop-player collection callback returned false");
+        } else if (remote.size < sizeof(ERCoopPlayerList) || remote.count > ER_COOP_PLAYER_CAPACITY) {
+            logCoopUpdate("[Minimap] coop-player collection returned an invalid snapshot size/count");
+        } else {
+            char message[192]{};
+            std::snprintf(message, sizeof(message),
+                          "[Minimap] coop-player snapshot accepted: count=%u map=%d area-raw=%08X",
+                          remote.count, next.state.mapId, next.state.rawMapId);
+            logCoopUpdate(message);
             for (uint32_t i = 0; i < remote.count; ++i) {
                 const auto &player = remote.players[i];
                 if (std::isfinite(player.mapX) && std::isfinite(player.mapY) &&
