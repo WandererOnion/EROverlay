@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -32,6 +33,24 @@ uintptr_t pointer(uintptr_t address) {
     uintptr_t value = 0;
     return readGame(address, value) ? value : 0;
 }
+struct WorldChrPlayerEntry {
+    uintptr_t chr;
+    uint8_t loadStatus;
+    uint8_t updateType;
+    uint8_t flags;
+    uint8_t padding[5];
+};
+static_assert(sizeof(WorldChrPlayerEntry) == 16);
+struct WorldChrVector4 {
+    float x, y, z, w;
+};
+constexpr uintptr_t WORLD_CHR_MAN_PLAYER_SET = 0x10EE0;
+constexpr uintptr_t CHR_SET_CAPACITY = 0x10;
+constexpr uintptr_t CHR_SET_ENTRIES = 0x18;
+constexpr uintptr_t CHR_INS_BLOCK_ID = 0x30;
+constexpr uintptr_t CHR_INS_CTRL = 0x58;
+constexpr uintptr_t CHR_CTRL_PHYSICS_MODEL = 0x1B0;
+constexpr size_t WORLD_CHR_MAX_ENTRIES = 256;
 struct ReadRequest {
     const wchar_t *path;
     void *allocator;
@@ -106,6 +125,12 @@ struct GameFiles::Impl {
     // avoids a ReadProcessMemory tree walk per flag.
     std::mutex flagMutex;
     util::EventFlagCache flagCache;
+    // RTTI-based lookup of the WorldChrMan singleton's static pointer slot.
+    // The slot is retried after startup if the singleton is not constructed yet.
+    std::mutex worldChrMutex;
+    uint32_t worldChrManSlotRva = 0;
+    uint32_t worldChrManVtableRva = 0;
+    uint64_t worldChrManRetry = 0;
 
     static void complete(uint32_t status, void *context, void *buffer, uint64_t size) {
         auto &item = *static_cast<Item *>(context);
@@ -156,6 +181,53 @@ struct GameFiles::Impl {
         auto generations = pool ? pointer(pool + 0x50) : 0;
         uint16_t generation = 0;
         return generations && readGame(generations + (item.nativeId & 0xffff) * 2, generation) && generation != ((item.nativeId >> 16) & 0xffff);
+    }
+
+    bool resolveWorldChrMan(uintptr_t &instance) {
+        instance = 0;
+        std::lock_guard lock(worldChrMutex);
+        const uint64_t now = GetTickCount64();
+        if (!worldChrManSlotRva) {
+            if (now < worldChrManRetry)
+                return false;
+            worldChrManRetry = now + 2000;
+
+            auto module = util::Module(nullptr);
+            util::PeImage image({module.base().as<const uint8_t *>(), module.size()}, base);
+            const uint32_t vtable = image.vtable(".?AVWorldChrMan@CS@@");
+            uint32_t dataRva = 0;
+            const auto data = image.section(".data", dataRva);
+            if (!vtable || data.empty())
+                return false;
+
+            std::vector<uint32_t> candidates;
+            for (size_t offset = 0; offset + sizeof(uintptr_t) <= data.size(); offset += alignof(uintptr_t)) {
+                uintptr_t object = 0;
+                std::memcpy(&object, data.data() + offset, sizeof(object));
+                if (!object || (object & (alignof(uintptr_t) - 1)))
+                    continue;
+                uintptr_t objectVtable = 0;
+                if (readGame(object, objectVtable) && objectVtable == base + vtable)
+                    candidates.push_back(dataRva + static_cast<uint32_t>(offset));
+            }
+            // Refuse to guess if the singleton pointer cannot be uniquely
+            // identified. No game-owned address is called or written.
+            if (candidates.size() != 1)
+                return false;
+            worldChrManSlotRva = candidates.front();
+            worldChrManVtableRva = vtable;
+        }
+
+        const uintptr_t value = pointer(base + worldChrManSlotRva);
+        uintptr_t objectVtable = 0;
+        if (!value || !readGame(value, objectVtable) || objectVtable != base + worldChrManVtableRva) {
+            worldChrManSlotRva = 0;
+            worldChrManVtableRva = 0;
+            worldChrManRetry = now + 2000;
+            return false;
+        }
+        instance = value;
+        return true;
     }
 
     void run() {
@@ -421,6 +493,120 @@ bool GameFiles::readGameLayout(ERGameLayout &layout) const {
     if (!compatible())
         return false;
     layout = impl_->bindings.layout;
+    return true;
+}
+
+bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &players) {
+    players = {};
+    players.size = sizeof(players);
+    if (!compatible() || !std::isfinite(mapState.x) || !std::isfinite(mapState.y))
+        return false;
+
+    uintptr_t world = 0;
+    if (!impl_->resolveWorldChrMan(world))
+        return false;
+
+    // WorldChrMan::player_chr_set and its ChrSet/ChrSetEntry layout are
+    // RTTI-identified Elden Ring structures. Entries are copied before use;
+    // render code never receives a pointer into game memory.
+    const uintptr_t set = world + WORLD_CHR_MAN_PLAYER_SET;
+    uint32_t capacity = 0;
+    uintptr_t entries = 0;
+    if (!readGame(set + CHR_SET_CAPACITY, capacity) || !readGame(set + CHR_SET_ENTRIES, entries) ||
+        !entries || !capacity || capacity > WORLD_CHR_MAX_ENTRIES)
+        return false;
+
+    std::array<WorldChrPlayerEntry, WORLD_CHR_MAX_ENTRIES> before{};
+    std::array<WorldChrPlayerEntry, WORLD_CHR_MAX_ENTRIES> after{};
+    SIZE_T copied = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(entries), before.data(),
+                           size_t(capacity) * sizeof(WorldChrPlayerEntry), &copied) ||
+        copied != size_t(capacity) * sizeof(WorldChrPlayerEntry))
+        return false;
+
+    constexpr uint8_t LOAD_ACTIVE = 2;
+    constexpr uint8_t UPDATE_LOCAL = 0;
+    constexpr uint8_t UPDATE_REMOTE = 4;
+    uintptr_t localChr = 0;
+    uint32_t localBlock = UINT32_MAX;
+    for (size_t i = 0; i < capacity; ++i) {
+        const auto &entry = before[i];
+        if (entry.chr && entry.loadStatus == LOAD_ACTIVE && entry.updateType == UPDATE_LOCAL) {
+            if (localChr && localChr != entry.chr)
+                return false;
+            localChr = entry.chr;
+            if (!readGame(entry.chr + CHR_INS_BLOCK_ID, localBlock))
+                return false;
+        }
+    }
+    if (!localChr || localBlock == UINT32_MAX)
+        return false;
+    const uint8_t localArea = static_cast<uint8_t>(localBlock >> 24);
+
+    auto readPhysics = [](uintptr_t chr, WorldChrVector4 &direction, WorldChrVector4 &position) {
+        const uintptr_t ctrl = pointer(chr + CHR_INS_CTRL);
+        return ctrl &&
+               readGame(ctrl + CHR_CTRL_PHYSICS_MODEL + 0x20, direction) &&
+               readGame(ctrl + CHR_CTRL_PHYSICS_MODEL + 0x30, position);
+    };
+    WorldChrVector4 localDirection{}, localPosition{};
+    if (!readPhysics(localChr, localDirection, localPosition) ||
+        !std::isfinite(localPosition.x) || !std::isfinite(localPosition.z))
+        return false;
+
+    ERCoopPlayerList next{};
+    next.size = sizeof(next);
+    for (size_t i = 0; i < capacity && next.count < ER_COOP_PLAYER_CAPACITY; ++i) {
+        const auto &entry = before[i];
+        if (!entry.chr || entry.loadStatus != LOAD_ACTIVE || entry.updateType != UPDATE_REMOTE)
+            continue;
+
+        uint32_t block = UINT32_MAX;
+        if (!readGame(entry.chr + CHR_INS_BLOCK_ID, block) || block == UINT32_MAX ||
+            static_cast<uint8_t>(block >> 24) != localArea)
+            continue;
+
+        WorldChrVector4 direction{}, position{};
+        if (!readPhysics(entry.chr, direction, position) ||
+            !std::isfinite(position.x) || !std::isfinite(position.z) ||
+            !std::isfinite(direction.x) || !std::isfinite(direction.z))
+            continue;
+
+        // Havok and block-space displacements use the same metre scale.
+        // The map's Y axis points south, opposite to world-space Z.
+        const float mapX = mapState.x + position.x - localPosition.x;
+        const float mapY = mapState.y - (position.z - localPosition.z);
+        float facingX = -direction.x;
+        float facingY = direction.z;
+        const float facingLength = std::sqrt(facingX * facingX + facingY * facingY);
+        if (!std::isfinite(mapX) || !std::isfinite(mapY) ||
+            std::abs(mapX) > 100000.f || std::abs(mapY) > 100000.f ||
+            !std::isfinite(facingLength) || facingLength < 0.001f)
+            continue;
+        facingX /= facingLength;
+        facingY /= facingLength;
+        next.players[next.count++] = {mapX, mapY, facingX, facingY};
+    }
+
+    // Reject a sample taken while the player set was being rebuilt.
+    copied = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(entries), after.data(),
+                           size_t(capacity) * sizeof(WorldChrPlayerEntry), &copied) ||
+        copied != size_t(capacity) * sizeof(WorldChrPlayerEntry) ||
+        std::memcmp(before.data(), after.data(), size_t(capacity) * sizeof(WorldChrPlayerEntry)) != 0)
+        return false;
+    uint32_t capacityAfter = 0;
+    uintptr_t entriesAfter = 0;
+    if (!readGame(set + CHR_SET_CAPACITY, capacityAfter) ||
+        !readGame(set + CHR_SET_ENTRIES, entriesAfter) ||
+        capacityAfter != capacity || entriesAfter != entries)
+        return false;
+    {
+        std::lock_guard lock(impl_->worldChrMutex);
+        if (!impl_->worldChrManSlotRva || pointer(impl_->base + impl_->worldChrManSlotRva) != world)
+            return false;
+    }
+    players = next;
     return true;
 }
 } // namespace er
