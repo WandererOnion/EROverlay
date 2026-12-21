@@ -206,7 +206,9 @@ struct GameFiles::Impl {
             for (size_t offset = 0; offset + sizeof(uintptr_t) <= data.size(); offset += alignof(uintptr_t)) {
                 uintptr_t object = 0;
                 std::memcpy(&object, data.data() + offset, sizeof(object));
-                if (!object || (object & (alignof(uintptr_t) - 1)))
+                // WorldChrMan is heap-allocated; skip null, unaligned and
+                // in-image values before probing candidate pointers.
+                if (object <= 0x10000 || object >= base || (object & (alignof(uintptr_t) - 1)))
                     continue;
                 uintptr_t objectVtable = 0;
                 if (!readGame(object, objectVtable) || objectVtable != base + vtable)
@@ -227,6 +229,7 @@ struct GameFiles::Impl {
             }
             worldChrManSlotRva = candidateSlot;
             worldChrManVtableRva = vtable;
+            util::nativeLog("coop-player WorldChrMan resolved: slot=+%x vtable=+%x\\n", candidateSlot, vtable);
         }
 
         const uintptr_t value = pointer(base + worldChrManSlotRva);
