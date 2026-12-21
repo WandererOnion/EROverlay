@@ -477,8 +477,10 @@ void Renderer::renderContent(const MapSnapshot &snapshot) {
                         screen.y = middle.y + dy * radius / distance;
                     }
                 } else {
-                    screen.x = std::clamp(screen.x, padding, minimapWidth_ - padding);
-                    screen.y = std::clamp(screen.y, padding, minimapHeight_ - padding);
+                    const float horizontalInset = std::min(padding, minimapWidth_ * .5f);
+                    const float verticalInset = std::min(padding, minimapHeight_ * .5f);
+                    screen.x = std::clamp(screen.x, horizontalInset, minimapWidth_ - horizontalInset);
+                    screen.y = std::clamp(screen.y, verticalInset, minimapHeight_ - verticalInset);
                 }
                 const float facingX = teammate.facingX * cosine - teammate.facingY * sine;
                 const float facingY = teammate.facingX * sine + teammate.facingY * cosine;
