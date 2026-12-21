@@ -461,9 +461,25 @@ void Renderer::renderContent(const MapSnapshot &snapshot) {
             }
         if (showCoopPlayers_)
             for (const auto &teammate: snapshot.coopPlayers) {
-                const auto screen = screenPoint(teammate.x, teammate.y);
-                if (outside(screen))
+                auto screen = screenPoint(teammate.x, teammate.y);
+                if (!std::isfinite(screen.x) || !std::isfinite(screen.y))
                     continue;
+                // Keep distant online players visible at the minimap edge
+                // instead of silently dropping them outside the +/-200px guard.
+                const float padding = 13.f;
+                if (currentShape_ == Shape::Circle) {
+                    const Point middle{minimapWidth_ * .5f, minimapHeight_ * .5f};
+                    float dx = screen.x - middle.x, dy = screen.y - middle.y;
+                    float distance = std::sqrt(dx * dx + dy * dy);
+                    const float radius = std::max(0.f, std::min(minimapWidth_, minimapHeight_) * .5f - padding);
+                    if (distance > radius && distance > 0.001f) {
+                        screen.x = middle.x + dx * radius / distance;
+                        screen.y = middle.y + dy * radius / distance;
+                    }
+                } else {
+                    screen.x = std::clamp(screen.x, padding, minimapWidth_ - padding);
+                    screen.y = std::clamp(screen.y, padding, minimapHeight_ - padding);
+                }
                 const float facingX = teammate.facingX * cosine - teammate.facingY * sine;
                 const float facingY = teammate.facingX * sine + teammate.facingY * cosine;
                 drawCoopPlayer(screen, facingX, facingY);
