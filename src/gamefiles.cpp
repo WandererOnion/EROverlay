@@ -200,21 +200,32 @@ struct GameFiles::Impl {
             if (!vtable || data.empty())
                 return false;
 
-            std::vector<uint32_t> candidates;
+            uint32_t candidateSlot = 0;
+            uintptr_t candidateObject = 0;
+            bool ambiguous = false;
             for (size_t offset = 0; offset + sizeof(uintptr_t) <= data.size(); offset += alignof(uintptr_t)) {
                 uintptr_t object = 0;
                 std::memcpy(&object, data.data() + offset, sizeof(object));
                 if (!object || (object & (alignof(uintptr_t) - 1)))
                     continue;
                 uintptr_t objectVtable = 0;
-                if (readGame(object, objectVtable) && objectVtable == base + vtable)
-                    candidates.push_back(dataRva + static_cast<uint32_t>(offset));
+                if (!readGame(object, objectVtable) || objectVtable != base + vtable)
+                    continue;
+                if (candidateObject && candidateObject != object) {
+                    ambiguous = true;
+                    break;
+                }
+                candidateObject = object;
+                if (!candidateSlot)
+                    candidateSlot = dataRva + static_cast<uint32_t>(offset);
             }
-            // Refuse to guess if the singleton pointer cannot be uniquely
-            // identified. No game-owned address is called or written.
-            if (candidates.size() != 1)
+            // Multiple aliases to the same singleton are harmless; distinct
+            // WorldChrMan instances are ambiguous and must not be guessed.
+            if (!candidateSlot || ambiguous) {
+                util::nativeLog("coop-player singleton unresolved: vtable=%x ambiguous=%d\n", vtable, ambiguous);
                 return false;
-            worldChrManSlotRva = candidates.front();
+            }
+            worldChrManSlotRva = candidateSlot;
             worldChrManVtableRva = vtable;
         }
 
