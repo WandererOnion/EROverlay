@@ -205,7 +205,7 @@ public:
             converters_.push_back(converter);
         }
     }
-    bool convert(uint32_t raw, float x, float z, float &mapX, float &mapY) {
+    bool convert(uint32_t raw, float x, float z, float &mapX, float &mapY, uint8_t requiredArea = 0) {
         for (const auto &converter: converters_) {
             uint32_t target = raw;
             float px = x, pz = z;
@@ -218,7 +218,7 @@ public:
                 pz += conversion->offset[2];
             }
             const auto &origin = converter.origin;
-            if ((target >> 24) != origin[3])
+            if ((target >> 24) != origin[3] || (requiredArea && origin[3] != requiredArea))
                 continue;
             const auto &settings = converter.settings;
             mapX = (px + (int((target >> 16) & 255) - int(origin[2])) * 256.f - settings[0]) * settings[5] + settings[3];
@@ -302,31 +302,104 @@ void Data::update() {
     }
     auto addresses = api->getGameAddresses();
     next.valid = true;
+    const auto layout = gameLayout();
+    auto view = next.state.viewModel;
+    if (conversionGeneration_ != next.state.generation || conversions_.size() > 4096) {
+        conversions_.clear();
+        conversionGeneration_ = next.state.generation;
+    }
+    // Reuse the same native map conversion trees that the minimap uses for
+    // graces, landmarks and MapForGoblins points.
+    MapConverter converter(view, layout.mapMask, conversions_);
     if (!showCoopPlayers) {
         logCoopUpdate("[Minimap] coop-player collection disabled by [markers] coop_players=false");
-    } else if (nativeApi->size < offsetof(EROverlayNativeAPI, readCoopPlayers) + sizeof(nativeApi->readCoopPlayers) ||
-               !nativeApi->readCoopPlayers) {
-        logCoopUpdate("[Minimap] coop-player collection skipped: native API callback is unavailable");
     } else {
-        ERCoopPlayerList remote{};
-        remote.size = sizeof(remote);
-        const bool readOk = nativeApi->readCoopPlayers(&next.state, &remote);
-        if (!readOk) {
-            logCoopUpdate("[Minimap] coop-player collection callback returned false");
-        } else if (remote.size < sizeof(ERCoopPlayerList) || remote.count > ER_COOP_PLAYER_CAPACITY) {
-            logCoopUpdate("[Minimap] coop-player collection returned an invalid snapshot size/count");
-        } else {
-            char message[192]{};
-            std::snprintf(message, sizeof(message),
-                          "[Minimap] coop-player snapshot accepted: count=%u map=%d area-raw=%08X",
-                          remote.count, next.state.mapId, next.state.rawMapId);
-            logCoopUpdate(message);
-            for (uint32_t i = 0; i < remote.count; ++i) {
-                const auto &player = remote.players[i];
-                if (std::isfinite(player.mapX) && std::isfinite(player.mapY) &&
-                    std::isfinite(player.facingX) && std::isfinite(player.facingY))
-                    next.coopPlayers.push_back({player.mapX, player.mapY, player.facingX, player.facingY});
+        const bool hasWorldReader =
+            nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopWorldPlayers) + sizeof(nativeApi->readCoopWorldPlayers) &&
+            nativeApi->readCoopWorldPlayers;
+        if (hasWorldReader) {
+            ERCoopWorldPlayerList remote{};
+            remote.size = sizeof(remote);
+            const bool readOk = nativeApi->readCoopWorldPlayers(&next.state, &remote);
+            if (!readOk) {
+                logCoopUpdate("[Minimap] coop-player world-sample callback returned false");
+            } else if (remote.size < sizeof(ERCoopWorldPlayerList) || remote.count > ER_COOP_PLAYER_CAPACITY) {
+                logCoopUpdate("[Minimap] coop-player world snapshot returned an invalid size/count");
+            } else {
+                // Surface/underground share map area 60; the Shadow Realm uses 61.
+                // Never project a player from a different world-map plane onto this one.
+                const uint8_t mapArea = next.state.mapId == 10 ? 61 : 60;
+                float localMapX = 0.f, localMapY = 0.f;
+                if (!converter.convert(remote.localRawBlockId, remote.localWorldX, remote.localWorldZ,
+                                       localMapX, localMapY, mapArea)) {
+                    logCoopUpdate("[Minimap] local player block has no conversion to the active map plane; trying legacy same-area projection");
+                    if (nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopPlayers) + sizeof(nativeApi->readCoopPlayers) &&
+                        nativeApi->readCoopPlayers) {
+                        ERCoopPlayerList legacy{};
+                        legacy.size = sizeof(legacy);
+                        if (nativeApi->readCoopPlayers(&next.state, &legacy) &&
+                            legacy.size >= sizeof(ERCoopPlayerList) && legacy.count <= ER_COOP_PLAYER_CAPACITY) {
+                            for (uint32_t i = 0; i < legacy.count; ++i) {
+                                const auto &player = legacy.players[i];
+                                if (std::isfinite(player.mapX) && std::isfinite(player.mapY) &&
+                                    std::isfinite(player.facingX) && std::isfinite(player.facingY))
+                                    next.coopPlayers.push_back({player.mapX, player.mapY, player.facingX, player.facingY});
+                            }
+                        }
+                    }
+                } else {
+                    uint32_t converted = 0, noMapConversion = 0;
+                    for (uint32_t i = 0; i < remote.count; ++i) {
+                        const auto &player = remote.players[i];
+                        if (!std::isfinite(player.worldX) || !std::isfinite(player.worldZ) ||
+                            !std::isfinite(player.facingX) || !std::isfinite(player.facingY)) {
+                            ++noMapConversion;
+                            continue;
+                        }
+                        float mapX = 0.f, mapY = 0.f;
+                        if (!converter.convert(player.rawBlockId, player.worldX, player.worldZ, mapX, mapY, mapArea)) {
+                            ++noMapConversion;
+                            continue;
+                        }
+                        // Anchor the converted world position to the game's live local map
+                        // position so the player arrow and native map markers share an origin.
+                        const float x = next.state.x + mapX - localMapX;
+                        const float y = next.state.y + mapY - localMapY;
+                        if (!std::isfinite(x) || !std::isfinite(y) ||
+                            std::abs(x) > 100000.f || std::abs(y) > 100000.f) {
+                            ++noMapConversion;
+                            continue;
+                        }
+                        next.coopPlayers.push_back({x, y, player.facingX, player.facingY});
+                        ++converted;
+                    }
+                    char message[224]{};
+                    std::snprintf(message, sizeof(message),
+                                  "[Minimap] coop-player world snapshot: raw=%u converted=%u unmapped=%u map=%d plane=%u",
+                                  remote.count, converted, noMapConversion, next.state.mapId, mapArea);
+                    logCoopUpdate(message);
+                }
             }
+        } else if (nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopPlayers) + sizeof(nativeApi->readCoopPlayers) &&
+                   nativeApi->readCoopPlayers) {
+            // Compatibility with cores that only expose the original same-area callback.
+            ERCoopPlayerList remote{};
+            remote.size = sizeof(remote);
+            const bool readOk = nativeApi->readCoopPlayers(&next.state, &remote);
+            if (!readOk) {
+                logCoopUpdate("[Minimap] legacy coop-player collection callback returned false");
+            } else if (remote.size < sizeof(ERCoopPlayerList) || remote.count > ER_COOP_PLAYER_CAPACITY) {
+                logCoopUpdate("[Minimap] legacy coop-player snapshot returned an invalid size/count");
+            } else {
+                for (uint32_t i = 0; i < remote.count; ++i) {
+                    const auto &player = remote.players[i];
+                    if (std::isfinite(player.mapX) && std::isfinite(player.mapY) &&
+                        std::isfinite(player.facingX) && std::isfinite(player.facingY))
+                        next.coopPlayers.push_back({player.mapX, player.mapY, player.facingX, player.facingY});
+                }
+            }
+        } else {
+            logCoopUpdate("[Minimap] coop-player collection skipped: native API callback is unavailable");
         }
     }
     auto camera = pointer(addresses.fieldArea);
@@ -382,7 +455,6 @@ void Data::update() {
         previousCount = snapshot_.decorations.size();
     }
     decorations->reserve(previousCount);
-    const auto layout = gameLayout();
     uint32_t homeId = 0;
     auto common = nativeApi->findParamTable(141);
     util::ParamRows commonRows;
@@ -396,12 +468,6 @@ void Data::update() {
         uint32_t base = 0, alternate = 0;
     };
     std::unordered_map<uint64_t, GraceIcons> nativeGraceIcons;
-    auto view = next.state.viewModel;
-    if (conversionGeneration_ != next.state.generation || conversions_.size() > 4096) {
-        conversions_.clear();
-        conversionGeneration_ = next.state.generation;
-    }
-    MapConverter converter(view, layout.mapMask, conversions_);
     uintptr_t graces = pointer(view + 0x2E8), end = pointer(view + 0x2F0);
     if (graces && end >= graces && layout.graceStride && (end - graces) % layout.graceStride == 0 && (end - graces) / layout.graceStride < 2000) {
         // Copy the native grace array once; fields past its end, or an

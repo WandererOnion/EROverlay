@@ -24,7 +24,8 @@ public:
     [[nodiscard]] uintptr_t findParamTable(uint32_t group) const;
     [[nodiscard]] bool readEventFlag(uint32_t id) const;
     [[nodiscard]] bool readGameLayout(ERGameLayout &layout) const;
-    [[nodiscard]] bool readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &players);
+    [[nodiscard]] bool readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &players); // Legacy same-area snapshot.
+    [[nodiscard]] bool readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlayerList &players);
 
 private:
     friend struct NativeFileVerifier;

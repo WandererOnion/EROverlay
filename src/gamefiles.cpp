@@ -770,49 +770,23 @@ bool GameFiles::readGameLayout(ERGameLayout &layout) const {
     return true;
 }
 
-bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &players) {
+bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlayerList &players) {
     players = {};
     players.size = sizeof(players);
     auto fail = [&](const char *reason) {
         if (shouldLogCoopDiagnostic())
-            util::nativeLog("coop-player read failed: %s map=%d view=%llx\n", reason, mapState.mapId,
+            util::nativeLog("coop-player world read failed: %s map=%d view=%llx\n", reason, mapState.mapId,
                             static_cast<unsigned long long>(mapState.viewModel));
         return false;
     };
     if (!compatible())
         return fail("native game bindings are not compatible");
-    if (!std::isfinite(mapState.x) || !std::isfinite(mapState.y))
-        return fail("map coordinates are not finite");
+    if (!mapState.viewModel || !std::isfinite(mapState.x) || !std::isfinite(mapState.y))
+        return fail("map view or coordinates are invalid");
 
     uintptr_t world = 0;
     if (!impl_->resolveWorldChrMan(world))
         return fail("WorldChrMan singleton is not resolved");
-
-    // ERMapState coordinates are already transformed into the map view's
-    // coordinate space. Read the same view converter scale so Havok metre
-    // offsets are transformed identically before being added to mapState.x/y.
-    if (!mapState.viewModel)
-        return fail("map view pointer is null");
-    uint64_t converterCount = 0;
-    if (!readGame(mapState.viewModel + MAP_VIEW_CONVERTER_COUNT, converterCount) ||
-        !converterCount || converterCount > 8)
-        return fail("map view converter count is unreadable or out of range");
-    const uint8_t mapArea = mapState.mapId == 10 ? 61 : 60;
-    float mapScale = 0.f;
-    for (uint64_t i = 0; i < converterCount; ++i) {
-        const uintptr_t converter = mapState.viewModel + MAP_VIEW_CONVERTER_BASE + i * MAP_VIEW_CONVERTER_STRIDE;
-        uint8_t originArea = 0;
-        float scale = 0.f;
-        if (!readGame(converter + MAP_VIEW_CONVERTER_ORIGIN + 3, originArea) || originArea != mapArea)
-            continue;
-        if (!readGame(converter + MAP_VIEW_CONVERTER_SETTINGS + 5 * sizeof(float), scale) ||
-            !std::isfinite(scale) || scale <= 0.f || scale > 10.f)
-            continue;
-        mapScale = scale;
-        break;
-    }
-    if (!mapScale)
-        return fail("no valid world-map converter scale found");
 
     // WorldChrMan::player_chr_set is a ChrSet<PlayerIns>. Entries are copied
     // before inspection; render code never receives game-owned pointers.
@@ -852,7 +826,6 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
         return fail("WorldChrMan::main_player is not a unique player ChrSet entry");
     if (!readGame(localChr + PLAYER_INS_CURRENT_BLOCK_ID, localBlock) || localBlock == UINT32_MAX)
         return fail("local PlayerIns current_block_id is unreadable");
-    const uint8_t localArea = static_cast<uint8_t>(localBlock >> 24);
 
     auto readPhysics = [](uintptr_t chr, WorldChrVector4 &direction, WorldChrVector4 &position) {
         const uintptr_t ctrl = pointer(chr + CHR_INS_CTRL);
@@ -865,10 +838,15 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
         !std::isfinite(localPosition.x) || !std::isfinite(localPosition.z))
         return fail("local player physics model matrix is unreadable");
 
-    ERCoopPlayerList next{};
+    ERCoopWorldPlayerList next{};
     next.size = sizeof(next);
+    next.localRawBlockId = localBlock & 0xFFFFFF00u;
+    next.localWorldX = localPosition.x;
+    next.localWorldZ = localPosition.z;
+    if (!(next.localRawBlockId >> 24) || (next.localRawBlockId >> 24) == 0xFF)
+        return fail("local PlayerIns block ID has an invalid map area");
+
     uint32_t otherEntries = 0;
-    uint32_t sameAreaEntries = 0;
     for (size_t i = 0; i < capacity && next.count < ER_COOP_PLAYER_CAPACITY; ++i) {
         const auto &entry = before[i];
         if (!entry.chr || entry.chr == localChr)
@@ -876,10 +854,14 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
         ++otherEntries;
 
         uint32_t block = UINT32_MAX;
-        if (!readGame(entry.chr + CHR_INS_BLOCK_ID, block) || block == UINT32_MAX ||
-            static_cast<uint8_t>(block >> 24) != localArea)
+        if (!readGame(entry.chr + CHR_INS_BLOCK_ID, block) || block == UINT32_MAX)
             continue;
-        ++sameAreaEntries;
+        // ChrIns::block_id includes a low-byte variant; map conversion tables
+        // are keyed by the canonical area/grid ID with that byte cleared.
+        const uint32_t rawBlockId = block & 0xFFFFFF00u;
+        const uint8_t area = static_cast<uint8_t>(rawBlockId >> 24);
+        if (!area || area == 0xFF)
+            continue;
 
         WorldChrVector4 direction{}, position{};
         if (!readPhysics(entry.chr, direction, position) ||
@@ -887,20 +869,15 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
             !std::isfinite(direction.x) || !std::isfinite(direction.z))
             continue;
 
-        // Match MapConverter: X follows world X, while map Y is -world Z.
-        const float mapX = mapState.x + (position.x - localPosition.x) * mapScale;
-        const float mapY = mapState.y - (position.z - localPosition.z) * mapScale;
-        // Characters face along model -Z; transform the facing vector to map axes.
+        // Characters face along model -Z; convert that vector to map axes.
         float facingX = -direction.x;
         float facingY = direction.z;
         const float facingLength = std::sqrt(facingX * facingX + facingY * facingY);
-        if (!std::isfinite(mapX) || !std::isfinite(mapY) ||
-            std::abs(mapX) > 100000.f || std::abs(mapY) > 100000.f ||
-            !std::isfinite(facingLength) || facingLength < 0.001f)
+        if (!std::isfinite(facingLength) || facingLength < 0.001f)
             continue;
         facingX /= facingLength;
         facingY /= facingLength;
-        next.players[next.count++] = {mapX, mapY, facingX, facingY};
+        next.players[next.count++] = {rawBlockId, position.x, position.z, facingX, facingY};
     }
 
     // Validate membership/layout but ignore flags and padding: those fields
@@ -917,11 +894,15 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
             return fail("player ChrSet membership changed during sampling");
     }
     uint32_t capacityAfter = 0;
-    uintptr_t entriesAfter = 0;
+    uintptr_t entriesAfter = 0, mainPlayerAfter = 0;
+    uint32_t localBlockAfter = UINT32_MAX;
     if (!readGame(set + CHR_SET_CAPACITY, capacityAfter) ||
         !readGame(set + CHR_SET_ENTRIES, entriesAfter) ||
-        capacityAfter != capacity || entriesAfter != entries)
-        return fail("player ChrSet storage moved during sampling");
+        capacityAfter != capacity || entriesAfter != entries ||
+        !readGame(world + WORLD_CHR_MAN_MAIN_PLAYER, mainPlayerAfter) || mainPlayerAfter != localChr ||
+        !readGame(localChr + PLAYER_INS_CURRENT_BLOCK_ID, localBlockAfter) ||
+        (localBlockAfter & 0xFFFFFF00u) != next.localRawBlockId)
+        return fail("player ChrSet or local player changed during sampling");
     {
         std::lock_guard lock(impl_->worldChrMutex);
         if (!impl_->worldChrManSlotRva || pointer(impl_->base + impl_->worldChrManSlotRva) != world)
@@ -930,8 +911,67 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
 
     players = next;
     if (shouldLogCoopDiagnostic())
-        util::nativeLog("coop-player read ok: capacity=%u occupied=%u main-player-matches=%u local-area=%u other=%u same-area=%u shown=%u map-scale=%.6f\n",
-                        capacity, occupiedEntries, localMatches, localArea, otherEntries, sameAreaEntries, next.count, mapScale);
+        util::nativeLog("coop-player world read ok: capacity=%u occupied=%u other=%u world-samples=%u local-area=%u\n",
+                        capacity, occupiedEntries, otherEntries, next.count,
+                        static_cast<unsigned>(next.localRawBlockId >> 24));
+    return true;
+}
+
+bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &players) {
+    players = {};
+    players.size = sizeof(players);
+    auto fail = [&](const char *reason) {
+        if (shouldLogCoopDiagnostic())
+            util::nativeLog("coop-player legacy projection failed: %s map=%d view=%llx\n", reason, mapState.mapId,
+                            static_cast<unsigned long long>(mapState.viewModel));
+        return false;
+    };
+    if (!std::isfinite(mapState.x) || !std::isfinite(mapState.y) || !mapState.viewModel)
+        return fail("map state is invalid");
+
+    ERCoopWorldPlayerList world{};
+    world.size = sizeof(world);
+    if (!readCoopWorldPlayers(mapState, world))
+        return false;
+
+    // Preserve the previous same-area coordinate projection for older minimap
+    // DLLs. Newer builds use readCoopWorldPlayers and the full native converter.
+    uint64_t converterCount = 0;
+    if (!readGame(mapState.viewModel + MAP_VIEW_CONVERTER_COUNT, converterCount) ||
+        !converterCount || converterCount > 8)
+        return fail("map view converter count is unreadable or out of range");
+    const uint8_t mapArea = mapState.mapId == 10 ? 61 : 60;
+    float mapScale = 0.f;
+    for (uint64_t i = 0; i < converterCount; ++i) {
+        const uintptr_t converter = mapState.viewModel + MAP_VIEW_CONVERTER_BASE + i * MAP_VIEW_CONVERTER_STRIDE;
+        uint8_t originArea = 0;
+        float scale = 0.f;
+        if (!readGame(converter + MAP_VIEW_CONVERTER_ORIGIN + 3, originArea) || originArea != mapArea)
+            continue;
+        if (!readGame(converter + MAP_VIEW_CONVERTER_SETTINGS + 5 * sizeof(float), scale) ||
+            !std::isfinite(scale) || scale <= 0.f || scale > 10.f)
+            continue;
+        mapScale = scale;
+        break;
+    }
+    if (!mapScale)
+        return fail("no valid world-map converter scale found");
+
+    ERCoopPlayerList next{};
+    next.size = sizeof(next);
+    const uint8_t localArea = static_cast<uint8_t>(world.localRawBlockId >> 24);
+    for (uint32_t i = 0; i < world.count && next.count < ER_COOP_PLAYER_CAPACITY; ++i) {
+        const auto &player = world.players[i];
+        if ((player.rawBlockId >> 24) != localArea)
+            continue;
+        const float mapX = mapState.x + (player.worldX - world.localWorldX) * mapScale;
+        const float mapY = mapState.y - (player.worldZ - world.localWorldZ) * mapScale;
+        if (!std::isfinite(mapX) || !std::isfinite(mapY) ||
+            std::abs(mapX) > 100000.f || std::abs(mapY) > 100000.f)
+            continue;
+        next.players[next.count++] = {mapX, mapY, player.facingX, player.facingY};
+    }
+    players = next;
     return true;
 }
 } // namespace er

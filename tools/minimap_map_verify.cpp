@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -20,13 +21,16 @@ namespace {
 std::array<uint8_t, 1200> view{}, menu{}, owner{}, pointTable{}, graceTable{}, commonTable{};
 std::array<uint8_t, 96> memoSave{};
 std::array<uint8_t, 1600> memoSlots{};
+std::array<uint8_t, 64> surfaceConversion{}, surfaceTreeHead{}, surfaceTreeNode{};
+std::array<uint8_t, 64> dlcConversion{}, dlcTreeHead{}, dlcTreeNode{};
+ERCoopWorldPlayerList coopWorld{};
 uintptr_t menuPointer = reinterpret_cast<uintptr_t>(menu.data());
 ERMapState state{};
 ERDisplayState display{};
 bool valid = true;
 bool completion = false;
-template<typename T>
-void put(std::array<uint8_t, 1200> &data, size_t offset, const T &value) {
+template<size_t N, typename T>
+void put(std::array<uint8_t, N> &data, size_t offset, const T &value) {
     std::memcpy(data.data() + offset, &value, sizeof(value));
 }
 void prepare() {
@@ -44,6 +48,21 @@ void prepare() {
     float settings[]{0, 0, 0, 128, 128, 1};
     std::memcpy(view.data() + 0xF8 + 12, settings, sizeof(settings));
     std::memcpy(view.data() + 0x128 + 12, settings, sizeof(settings));
+    auto setConversion = [](auto &conversion, auto &head, auto &node, uint32_t key, uint32_t target) {
+        put(conversion, 16, reinterpret_cast<uintptr_t>(head.data()));
+        put(head, 8, reinterpret_cast<uintptr_t>(node.data()));
+        put(head, 25, uint8_t{1}); // nil sentinel
+        put(node, 0, reinterpret_cast<uintptr_t>(head.data()));
+        put(node, 25, uint8_t{0});
+        put(node, 28, key);
+        put(node, 32, target);
+        const float offset[3]{10.f, 0.f, 20.f};
+        std::memcpy(node.data() + 36, offset, sizeof(offset));
+    };
+    setConversion(surfaceConversion, surfaceTreeHead, surfaceTreeNode, 0x1E010200, 0x3C1C4000);
+    setConversion(dlcConversion, dlcTreeHead, dlcTreeNode, 0x1F010200, 0x3D1C4000);
+    put(view, 0x120, reinterpret_cast<uintptr_t>(surfaceConversion.data()));
+    put(view, 0x150, reinterpret_cast<uintptr_t>(dlcConversion.data()));
     er::params::ParamEntryOffset entry{90000, 128, 0};
     put(pointTable, 0xA, uint16_t{1});
     put(pointTable, 0x40, entry);
@@ -108,13 +127,79 @@ int main() {
     };
     native.findParamTable = [](uint32_t group) -> uintptr_t { return reinterpret_cast<uintptr_t>((group == 43 ? graceTable : group == 87 ? pointTable : commonTable).data()); };
     native.readEventFlag = [](uint32_t id) { return id == 1 || (id == 2 && completion); };
+    coopWorld = {};
+    coopWorld.size = sizeof(coopWorld);
+    coopWorld.count = 1;
+    coopWorld.localRawBlockId = 0x3C1C4000;
+    coopWorld.localWorldX = 128.f;
+    coopWorld.localWorldZ = 128.f;
+    coopWorld.players[0] = {0x1E010200, 138.f, 148.f, 0.f, 1.f};
+    native.readCoopWorldPlayers = [](const ERMapState *, ERCoopWorldPlayerList *out) {
+        if (!out)
+            return false;
+        *out = coopWorld;
+        return true;
+    };
+    native.size = sizeof(native);
     er::minimap::nativeApi = &native;
     er::minimap::Data data;
     data.update();
     auto first = data.snapshot();
     if (!first.valid || !first.state.deathValid || first.state.underground != 0 || first.state.deathMapId != 0 || first.decorations.size() != 1 || first.decorations[0].x != 128 ||
-        first.decorations[0].y != 128 || first.decorations[0].iconId != 3 || first.decorations[0].cleared)
+        first.decorations[0].y != 128 || first.decorations[0].iconId != 3 || first.decorations[0].cleared ||
+        first.coopPlayers.size() != 1 || std::abs(first.coopPlayers[0].x - 148.f) > .001f || std::abs(first.coopPlayers[0].y - 88.f) > .001f)
         return 1;
+
+    // A remote player in another legacy-map area is converted onto the local
+    // surface plane, even though the raw block area differs from the host.
+    ++state.generation;
+    data.update();
+    auto cave = data.snapshot();
+    if (cave.coopPlayers.size() != 1 || std::abs(cave.coopPlayers[0].x - 148.f) > .001f ||
+        std::abs(cave.coopPlayers[0].y - 88.f) > .001f)
+        return 22;
+
+    // A direct DLC block must not be projected onto the surface world-map plane.
+    coopWorld.players[0].rawBlockId = 0x3D1C4000;
+    ++state.generation;
+    data.update();
+    if (!data.snapshot().coopPlayers.empty())
+        return 23;
+
+    // Underground locations share the surface map's conversion plane.
+    state.underground = 1;
+    view[0x30] = 1;
+    coopWorld.players[0].rawBlockId = 0x1E010200;
+    ++state.generation;
+    data.update();
+    if (data.snapshot().coopPlayers.size() != 1 || data.snapshot().state.underground != 1)
+        return 24;
+
+    // The Shadow Realm uses its own map plane and its own legacy conversion tree.
+    state.mapId = 10;
+    state.underground = 0;
+    put(view, 0x24, int32_t{10});
+    view[0x30] = 0;
+    coopWorld.localRawBlockId = 0x3D1C4000;
+    coopWorld.players[0].rawBlockId = 0x1F010200;
+    ++state.generation;
+    data.update();
+    auto dlc = data.snapshot();
+    if (dlc.coopPlayers.size() != 1 || std::abs(dlc.coopPlayers[0].x - 148.f) > .001f ||
+        std::abs(dlc.coopPlayers[0].y - 88.f) > .001f)
+        return 25;
+
+    // Restore the original surface fixture for the remainder of the map checks.
+    state.mapId = 0;
+    state.underground = 0;
+    state.rawMapId = 0x3C1C4000;
+    put(view, 0x14, state.rawMapId);
+    put(view, 0x24, int32_t{0});
+    view[0x30] = 0;
+    coopWorld.localRawBlockId = 0x3C1C4000;
+    coopWorld.players[0].rawBlockId = 0x1E010200;
+    ++state.generation;
+    data.update();
     completion = true;
     ++state.generation;
     data.update();
@@ -251,5 +336,5 @@ int main() {
         return 21;
     er::minimap::nativeApi = nullptr;
     std::puts(
-        "PASS: production view reads, deaths, marker conversion, NPC/mod point visibility, quest landmarks, text-driven removal, cache reconfiguration, Home and invalidation.");
+        "PASS: production view reads, deaths, surface/dungeon/underground/DLC player projection, plane filtering, marker conversion, NPC/mod point visibility, quest landmarks, text-driven removal, cache reconfiguration, Home and invalidation.");
 }

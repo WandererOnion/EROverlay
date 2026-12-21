@@ -93,6 +93,25 @@ typedef struct {
     ERCoopPlayer players[ER_COOP_PLAYER_CAPACITY];
 } ERCoopPlayerList;
 
+// Raw world-space player samples. The minimap converts these with the same
+// native map converter used for graces, landmarks and mod-added map points.
+typedef struct {
+    uint32_t rawBlockId; // area << 24 | gridX << 16 | gridZ << 8; variant cleared.
+    float worldX;
+    float worldZ;
+    float facingX;
+    float facingY;
+} ERCoopWorldPlayer;
+
+typedef struct {
+    uint32_t size;
+    uint32_t count;
+    uint32_t localRawBlockId;
+    float localWorldX;
+    float localWorldZ;
+    ERCoopWorldPlayer players[ER_COOP_PLAYER_CAPACITY];
+} ERCoopWorldPlayerList;
+
 typedef struct {
     uint32_t size;
     uint32_t version;
@@ -132,6 +151,9 @@ typedef struct {
     // Appended, size-gated snapshot of remote player positions. The core
     // reads game-owned objects and returns copied map coordinates only.
     bool (*readCoopPlayers)(const ERMapState *mapState, ERCoopPlayerList *players);
+    // Newer minimap path: copy raw world samples so its native MapConverter
+    // can project cross-area/dungeon players into the active world-map layer.
+    bool (*readCoopWorldPlayers)(const ERMapState *mapState, ERCoopWorldPlayerList *players);
 } EROverlayNativeAPI;
 
 #define ER_NATIVE_API_V1_SIZE offsetof(EROverlayNativeAPI, readGameLayout)
