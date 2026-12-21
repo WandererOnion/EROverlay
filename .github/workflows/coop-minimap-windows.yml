@@ -33,9 +33,7 @@ jobs:
           path: |
             build/bin/EROverlay.dll
             build/bin/overlays/Minimap.dll
-            configs/minimap.ini
-            configs/common.ini
-            configs/input.ini
-            configs/style.ini
+            configs/*.ini
+            configs_CN/*.ini
           if-no-files-found: error
           retention-days: 14
