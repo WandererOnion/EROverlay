@@ -39,6 +39,8 @@ void Renderer::init(void *context, void *allocFunc, void *freeFunc, void *userDa
     showLandmarks_ = settings.showLandmarks;
     showOthers_ = settings.showOthers;
     gData.setShowOthers(showOthers_);
+    showCoopPlayers_ = settings.showCoopPlayers;
+    gData.setShowCoopPlayers(showCoopPlayers_);
     borderColor_ = settings.borderColor;
     borderWidth_ = settings.borderWidth;
     presets_ = std::move(settings.presets);
@@ -307,6 +309,31 @@ void Renderer::drawPlayerMarker(const PlayerMarkerInfo &marker, Point center, fl
     draw->AddText(font, size, position, color, text);
 }
 
+void Renderer::drawCoopPlayer(Point center, float facingX, float facingY) {
+    if (!std::isfinite(center.x) || !std::isfinite(center.y) ||
+        !std::isfinite(facingX) || !std::isfinite(facingY))
+        return;
+    const float length = std::sqrt(facingX * facingX + facingY * facingY);
+    if (!std::isfinite(length) || length < 0.001f)
+        return;
+    facingX /= length;
+    facingY /= length;
+
+    // Directional blue triangle; its size is screen-relative so it remains
+    // readable at every map zoom. player_scale also controls teammate arrows.
+    const float radius = std::clamp(6.0f * currentExtraPlayerScale_, 3.0f, 16.0f);
+    const ImVec2 direction(facingX, facingY);
+    const ImVec2 perpendicular(-facingY, facingX);
+    const ImVec2 tip(center.x + direction.x * radius, center.y + direction.y * radius);
+    const ImVec2 rear(center.x - direction.x * radius * 0.65f, center.y - direction.y * radius * 0.65f);
+    const ImVec2 left(rear.x + perpendicular.x * radius * 0.62f, rear.y + perpendicular.y * radius * 0.62f);
+    const ImVec2 right(rear.x - perpendicular.x * radius * 0.62f, rear.y - perpendicular.y * radius * 0.62f);
+    const int alpha = std::clamp(int(currentAlpha_ * 255.f), 0, 255);
+    auto *draw = ImGui::GetWindowDrawList();
+    draw->AddTriangleFilled(tip, left, right, IM_COL32(65, 175, 255, alpha));
+    draw->AddTriangle(tip, left, right, IM_COL32(8, 35, 75, alpha), 1.0f);
+}
+
 void Renderer::drawTile(const TileView &tile, Point player, float cosine, float sine) {
     if (!tile.view.gpuHandle)
         return;
@@ -430,6 +457,15 @@ void Renderer::renderContent(const MapSnapshot &snapshot) {
                 case MapLayer::Player:
                     drawPlayer();
                     break;
+            }
+        if (showCoopPlayers_)
+            for (const auto &teammate: snapshot.coopPlayers) {
+                const auto screen = screenPoint(teammate.x, teammate.y);
+                if (outside(screen))
+                    continue;
+                const float facingX = teammate.facingX * cosine - teammate.facingY * sine;
+                const float facingY = teammate.facingX * sine + teammate.facingY * cosine;
+                drawCoopPlayer(screen, facingX, facingY);
             }
     } else
         drawPlayer();
