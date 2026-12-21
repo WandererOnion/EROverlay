@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -43,6 +44,277 @@ bool shouldLogCoopDiagnostic() {
     }
     return false;
 }
+
+struct Fd4SingletonInstruction {
+    enum Kind : uint8_t { MovEdx, LeaRcx, LeaR8, MovR9 } kind;
+    uint32_t position;
+};
+
+uint32_t instructionSize(Fd4SingletonInstruction::Kind kind) {
+    switch (kind) {
+    case Fd4SingletonInstruction::MovEdx: return 5;
+    case Fd4SingletonInstruction::LeaRcx:
+    case Fd4SingletonInstruction::LeaR8: return 7;
+    case Fd4SingletonInstruction::MovR9: return 3;
+    }
+    return 0;
+}
+
+bool matchBytes(std::span<const uint8_t> bytes, size_t position, const uint8_t *pattern, size_t size) {
+    return position <= bytes.size() && size <= bytes.size() - position &&
+           std::memcmp(bytes.data() + position, pattern, size) == 0;
+}
+
+// Locate Dantelion2 FD4Singleton registration sequences without relying on
+// the MSVC RTTI type-name lookup that failed on the user's 1.17.2 executable.
+std::vector<uint32_t> findFd4SingletonCandidates(std::span<const uint8_t> text) {
+    constexpr uint8_t LEA_RCX[] = {0x48, 0x8D, 0x0D};
+    constexpr uint8_t LEA_R8[] = {0x4C, 0x8D, 0x05};
+    constexpr uint8_t MOV_R9[] = {0x4C, 0x8B, 0xC8};
+    std::vector<uint32_t> candidates;
+
+    for (size_t mov = 0; mov < text.size(); ++mov) {
+        if (text[mov] != 0xBA || mov > UINT32_MAX)
+            continue;
+
+        std::array<Fd4SingletonInstruction, 4> instructions{};
+        size_t count = 1;
+        instructions[0] = {Fd4SingletonInstruction::MovEdx, static_cast<uint32_t>(mov)};
+        bool valid = true;
+
+        while (count < instructions.size()) {
+            const size_t next = size_t(instructions[count - 1].position) +
+                                instructionSize(instructions[count - 1].kind);
+            if (next + 3 > text.size()) {
+                valid = false;
+                break;
+            }
+            if (text[next] == 0xE8)
+                break;
+            Fd4SingletonInstruction::Kind kind;
+            if (matchBytes(text, next, LEA_RCX, sizeof(LEA_RCX)))
+                kind = Fd4SingletonInstruction::LeaRcx;
+            else if (matchBytes(text, next, LEA_R8, sizeof(LEA_R8)))
+                kind = Fd4SingletonInstruction::LeaR8;
+            else if (matchBytes(text, next, MOV_R9, sizeof(MOV_R9)))
+                kind = Fd4SingletonInstruction::MovR9;
+            else {
+                valid = false;
+                break;
+            }
+            instructions[count++] = {kind, static_cast<uint32_t>(next)};
+        }
+
+        while (valid && count < instructions.size()) {
+            const uint32_t first = instructions[0].position;
+            if (first < 7) {
+                valid = false;
+                break;
+            }
+            const size_t previous = first - 7;
+            Fd4SingletonInstruction::Kind kind;
+            uint32_t position = static_cast<uint32_t>(previous);
+            if (matchBytes(text, previous, LEA_RCX, sizeof(LEA_RCX)))
+                kind = Fd4SingletonInstruction::LeaRcx;
+            else if (matchBytes(text, previous, LEA_R8, sizeof(LEA_R8)))
+                kind = Fd4SingletonInstruction::LeaR8;
+            else if (matchBytes(text, previous + 4, MOV_R9, sizeof(MOV_R9))) {
+                kind = Fd4SingletonInstruction::MovR9;
+                position += 4;
+            } else {
+                valid = false;
+                break;
+            }
+            std::move_backward(instructions.begin(), instructions.begin() + count, instructions.begin() + count + 1);
+            instructions[0] = {kind, position};
+            ++count;
+        }
+
+        unsigned mask = 0;
+        if (valid && count == instructions.size()) {
+            for (const auto &instruction : instructions) {
+                switch (instruction.kind) {
+                case Fd4SingletonInstruction::LeaRcx: mask |= 1; break;
+                case Fd4SingletonInstruction::LeaR8: mask |= 2; break;
+                case Fd4SingletonInstruction::MovR9: mask |= 8; break;
+                default: break;
+                }
+            }
+        }
+        if (mask == 11)
+            candidates.push_back(instructions[0].position);
+    }
+    return candidates;
+}
+
+bool decodeRelativeRva(std::span<const uint8_t> section, uint32_t sectionRva,
+                       uint32_t displacementOffset, size_t imageSize, uint32_t &target) {
+    int32_t displacement = 0;
+    if (displacementOffset > section.size() ||
+        sizeof(displacement) > section.size() - displacementOffset)
+        return false;
+    std::memcpy(&displacement, section.data() + displacementOffset, sizeof(displacement));
+    const int64_t address = int64_t(sectionRva) + displacementOffset + sizeof(displacement) + displacement;
+    if (address <= 0 || uint64_t(address) >= imageSize || uint64_t(address) > UINT32_MAX)
+        return false;
+    target = static_cast<uint32_t>(address);
+    return true;
+}
+
+bool extractFd4SingletonReference(std::span<const uint8_t> text, uint32_t candidate,
+                                  uint32_t &slotDisplacement, uint32_t &reflectionDisplacement,
+                                  uint32_t &getterDisplacement) {
+    constexpr uint8_t LEA_RCX[] = {0x48, 0x8D, 0x0D};
+    constexpr uint8_t REX_MASK = 0xF8;
+
+    for (uint32_t callPadding = 0; callPadding <= 1; ++callPadding) {
+        if (candidate < 5 + callPadding)
+            continue;
+        const uint32_t call = candidate - 5 - callPadding;
+        if (call >= text.size() || text[call] != 0xE8 || call < 7)
+            continue;
+        const uint32_t lea = call - 7;
+        if (!matchBytes(text, lea, LEA_RCX, sizeof(LEA_RCX)))
+            continue;
+
+        uint32_t jump = UINT32_MAX;
+        if (lea >= 2 && text[lea - 2] == 0x75)
+            jump = lea - 2;
+        else if (lea >= 6 && text[lea - 6] == 0x0F && text[lea - 5] == 0x85)
+            jump = lea - 6;
+        if (jump < 3)
+            continue;
+        const uint32_t test = jump - 3;
+        if (test + 3 > text.size())
+            continue;
+        const uint8_t testRex = text[test];
+        const uint8_t testModrm = text[test + 2];
+        const uint8_t testRexb = testRex & 1;
+        const uint8_t testReg1 = testModrm & 7;
+        const uint8_t testReg2 = (testModrm >> 3) & 7;
+        if ((testRex & REX_MASK) != 0x48 || (testModrm & 0xC0) != 0xC0 ||
+            testReg1 != testReg2)
+            continue;
+
+        for (uint32_t movPadding = 0; movPadding <= 3; ++movPadding) {
+            if (test < 7 + movPadding)
+                continue;
+            const uint32_t mov = test - 7 - movPadding;
+            if (mov + 7 > text.size())
+                continue;
+            const uint8_t rex = text[mov];
+            const uint8_t modrm = text[mov + 2];
+            const uint8_t rexW = (rex >> 2) & 1;
+            const uint8_t mod = modrm & 0xC0;
+            const uint8_t mem = modrm & 7;
+            const uint8_t reg = (modrm >> 3) & 7;
+            if ((rex & REX_MASK) == 0x48 && mod == 0 && mem == 5 &&
+                rexW == testRexb && reg == testReg1) {
+                slotDisplacement = mov + 3;
+                reflectionDisplacement = lea + 3;
+                getterDisplacement = call + 1;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+const char *callSingletonName(uintptr_t getter, uintptr_t reflection) noexcept {
+    using Getter = const char *(__cdecl *)(const void *);
+    auto function = reinterpret_cast<Getter>(getter);
+    const char *name = nullptr;
+    __try {
+        name = function(reinterpret_cast<const void *>(reflection));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        name = nullptr;
+    }
+    return name;
+}
+
+bool readSingletonName(uintptr_t address, char (&name)[64]) {
+    std::memset(name, 0, sizeof(name));
+    for (size_t i = 0; i < sizeof(name); ++i) {
+        if (!readGame(address + i, name[i]))
+            return false;
+        if (!name[i])
+            return true;
+    }
+    return false;
+}
+
+bool resolveFd4SingletonSlot(uintptr_t base, uint32_t &slotRva,
+                             uint32_t &candidateCount, uint32_t &initializedCount,
+                             uint32_t &nameMatchCount) {
+    candidateCount = initializedCount = nameMatchCount = 0;
+    auto module = util::Module(nullptr);
+    util::PeImage image({module.base().as<const uint8_t *>(), module.size()}, base);
+    uint32_t textRva = 0, dataRva = 0;
+    const auto text = image.section(".text", textRva);
+    const auto data = image.section(".data", dataRva);
+    if (text.empty() || data.empty() || module.size() > UINT32_MAX)
+        return false;
+
+    struct Reference {
+        uint32_t slot;
+        uint32_t reflection;
+        uint32_t getter;
+    };
+    std::vector<Reference> references;
+    const auto candidates = findFd4SingletonCandidates(text);
+    candidateCount = static_cast<uint32_t>(std::min<size_t>(candidates.size(), UINT32_MAX));
+    for (uint32_t candidate : candidates) {
+        uint32_t slotDisp = 0, reflectionDisp = 0, getterDisp = 0;
+        if (!extractFd4SingletonReference(text, candidate, slotDisp, reflectionDisp, getterDisp))
+            continue;
+        uint32_t slot = 0, reflection = 0, getter = 0;
+        if (!decodeRelativeRva(text, textRva, slotDisp, module.size(), slot) ||
+            !decodeRelativeRva(text, textRva, reflectionDisp, module.size(), reflection) ||
+            !decodeRelativeRva(text, textRva, getterDisp, module.size(), getter) ||
+            slot < dataRva || uint64_t(slot - dataRva) + sizeof(uintptr_t) > data.size() ||
+            (slot & (alignof(uintptr_t) - 1)) || !image.executable(getter))
+            continue;
+        if (std::none_of(references.begin(), references.end(),
+                         [&](const Reference &reference) { return reference.slot == slot; }))
+            references.push_back({slot, reflection, getter});
+    }
+
+    // Wait until Dantelion2 reflection is initialized before invoking its
+    // name getter, as the game's singleton map is populated lazily.
+    for (const auto &reference : references) {
+        uintptr_t value = 0;
+        if (readGame(base + reference.slot, value) && value > 0x10000)
+            ++initializedCount;
+    }
+    if (!initializedCount)
+        return false;
+
+    uintptr_t matchedObject = 0;
+    uint32_t matchedSlot = 0;
+    for (const auto &reference : references) {
+        const char *rawName = callSingletonName(base + reference.getter, base + reference.reflection);
+        if (!rawName || reinterpret_cast<uintptr_t>(rawName) < 0x10000)
+            continue;
+        char name[64]{};
+        if (!readSingletonName(reinterpret_cast<uintptr_t>(rawName), name) ||
+            std::strcmp(name, "WorldChrMan") != 0)
+            continue;
+        ++nameMatchCount;
+        uintptr_t object = 0;
+        if (!readGame(base + reference.slot, object))
+            continue;
+        if (matchedSlot && object && matchedObject && object != matchedObject)
+            return false;
+        if (!matchedSlot || (!matchedObject && object)) {
+            matchedSlot = reference.slot;
+            matchedObject = object;
+        }
+    }
+    if (!matchedSlot)
+        return false;
+    slotRva = matchedSlot;
+    return true;
+}
 struct WorldChrPlayerEntry {
     uintptr_t chr;
     uint8_t loadStatus;
@@ -55,6 +327,7 @@ struct WorldChrVector4 {
     float x, y, z, w;
 };
 constexpr uintptr_t WORLD_CHR_MAN_PLAYER_SET = 0x10EE0; // WorldChrMan::player_chr_set
+constexpr uintptr_t WORLD_CHR_MAN_MAIN_PLAYER = 0x1E508; // WorldChrMan::main_player
 constexpr uintptr_t CHR_SET_CAPACITY = 0x10;                // ChrSet::capacity
 constexpr uintptr_t CHR_SET_ENTRIES = 0x18;                 // ChrSet::entries
 constexpr uintptr_t CHR_INS_BLOCK_ID = 0x30;                // ChrIns::block_id (remote players)
@@ -141,11 +414,10 @@ struct GameFiles::Impl {
     // avoids a ReadProcessMemory tree walk per flag.
     std::mutex flagMutex;
     util::EventFlagCache flagCache;
-    // RTTI-based lookup of the WorldChrMan singleton's static pointer slot.
-    // The slot is retried after startup if the singleton is not constructed yet.
+    // DLRF reflection lookup of the WorldChrMan singleton's static pointer slot.
+    // Cache the slot; the instance itself may not exist during early boot.
     std::mutex worldChrMutex;
     uint32_t worldChrManSlotRva = 0;
-    uint32_t worldChrManVtableRva = 0;
     uint64_t worldChrManRetry = 0;
 
     static void complete(uint32_t status, void *context, void *buffer, uint64_t size) {
@@ -207,74 +479,31 @@ struct GameFiles::Impl {
             if (now < worldChrManRetry)
                 return false;
             worldChrManRetry = now + 2000;
-
-            auto module = util::Module(nullptr);
-            util::PeImage image({module.base().as<const uint8_t *>(), module.size()}, base);
-            // Try both RTTI spellings: the reverse-engineered type may be
-            // emitted with or without the CS namespace in a particular build.
-            uint32_t vtable = image.vtable(".?AVWorldChrMan@CS@@");
-            if (!vtable)
-                vtable = image.vtable(".?AVWorldChrMan@@");
-            uint32_t dataRva = 0;
-            const auto data = image.section(".data", dataRva);
-            if (!vtable || data.empty()) {
+            uint32_t candidates = 0, initialized = 0, matches = 0;
+            uint32_t slot = 0;
+            if (!resolveFd4SingletonSlot(base, slot, candidates, initialized, matches)) {
                 if (shouldLogCoopDiagnostic())
-                    util::nativeLog("coop-player singleton lookup failed: vtable=%x data-size=%zu\n", vtable, data.size());
+                    util::nativeLog("coop-player DLRF singleton lookup failed: candidates=%u initialized=%u names=%u\n",
+                                    candidates, initialized, matches);
                 return false;
             }
-
-            uint32_t candidateSlot = 0;
-            uintptr_t candidateObject = 0;
-            bool ambiguous = false;
-            uint32_t candidateCount = 0;
-            for (size_t offset = 0; offset + sizeof(uintptr_t) <= data.size(); offset += alignof(uintptr_t)) {
-                uintptr_t object = 0;
-                std::memcpy(&object, data.data() + offset, sizeof(object));
-                // WorldChrMan is heap-allocated; skip null, unaligned and
-                // in-image values before probing candidate pointers.
-                if (object <= 0x10000 || object >= base || (object & (alignof(uintptr_t) - 1)))
-                    continue;
-                uintptr_t objectVtable = 0;
-                if (!readGame(object, objectVtable) || objectVtable != base + vtable)
-                    continue;
-                if (candidateObject && candidateObject != object) {
-                    ambiguous = true;
-                    break;
-                }
-                candidateObject = object;
-                ++candidateCount;
-                if (!candidateSlot)
-                    candidateSlot = dataRva + static_cast<uint32_t>(offset);
-            }
-            // Multiple aliases to the same singleton are harmless; distinct
-            // WorldChrMan instances are ambiguous and must not be guessed.
-            if (!candidateSlot || ambiguous) {
-                if (shouldLogCoopDiagnostic())
-                    util::nativeLog("coop-player singleton unresolved: aliases=%u ambiguous=%d vtable=+%x\n",
-                                    candidateCount, ambiguous, vtable);
-                return false;
-            }
-            worldChrManSlotRva = candidateSlot;
-            worldChrManVtableRva = vtable;
+            worldChrManSlotRva = slot;
             if (shouldLogCoopDiagnostic())
-                util::nativeLog("coop-player WorldChrMan resolved: slot=+%x vtable=+%x\n", candidateSlot, vtable);
+                util::nativeLog("coop-player WorldChrMan DLRF singleton resolved: slot=+%x candidates=%u\n",
+                                slot, candidates);
         }
 
         const uintptr_t value = pointer(base + worldChrManSlotRva);
-        uintptr_t objectVtable = 0;
-        if (!value || !readGame(value, objectVtable) || objectVtable != base + worldChrManVtableRva) {
-            worldChrManSlotRva = 0;
-            worldChrManVtableRva = 0;
-            worldChrManRetry = now + 2000;
+        if (!value || value < 0x10000) {
             if (shouldLogCoopDiagnostic())
-                util::nativeLog("coop-player singleton slot invalid: object=%llx vtable=%llx expected=%llx\n",
-                                static_cast<unsigned long long>(value), static_cast<unsigned long long>(objectVtable),
-                                static_cast<unsigned long long>(base + worldChrManVtableRva));
+                util::nativeLog("coop-player WorldChrMan singleton slot is not initialized: slot=+%x\n",
+                                worldChrManSlotRva);
             return false;
         }
         instance = value;
         return true;
     }
+
     void run() {
         auto module = util::Module(nullptr);
         util::PeImage image({module.base().as<const uint8_t *>(), module.size()}, base);
@@ -602,26 +831,25 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
         copied != size_t(capacity) * sizeof(WorldChrPlayerEntry))
         return fail("player ChrSet entry array could not be copied");
 
-    // Identify the local player only. Every other live PlayerIns is eligible:
-    // there is deliberately no team/phantom filter, so invaders and duelists
-    // are retained alongside Seamless Co-op partners.
-    constexpr uint8_t UPDATE_LOCAL = 0;
-    uintptr_t localChr = 0;
+    // WorldChrMan::main_player is the authoritative local-player identity.
+    // All other entries remain eligible, including co-op partners, invaders and
+    // duelists; no team or phantom-type filter is applied.
+    const uintptr_t localChr = pointer(world + WORLD_CHR_MAN_MAIN_PLAYER);
+    if (!localChr || localChr < 0x10000)
+        return fail("WorldChrMan::main_player is null or unreadable");
     uint32_t localBlock = UINT32_MAX;
     uint32_t occupiedEntries = 0;
+    uint32_t localMatches = 0;
     for (size_t i = 0; i < capacity; ++i) {
         const auto &entry = before[i];
         if (!entry.chr)
             continue;
         ++occupiedEntries;
-        if (entry.updateType != UPDATE_LOCAL)
-            continue;
-        if (localChr && localChr != entry.chr)
-            return fail("player ChrSet contains multiple local entries");
-        localChr = entry.chr;
+        if (entry.chr == localChr)
+            ++localMatches;
     }
-    if (!localChr)
-        return fail("no local PlayerIns entry in player ChrSet");
+    if (localMatches != 1)
+        return fail("WorldChrMan::main_player is not a unique player ChrSet entry");
     if (!readGame(localChr + PLAYER_INS_CURRENT_BLOCK_ID, localBlock) || localBlock == UINT32_MAX)
         return fail("local PlayerIns current_block_id is unreadable");
     const uint8_t localArea = static_cast<uint8_t>(localBlock >> 24);
@@ -702,8 +930,8 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
 
     players = next;
     if (shouldLogCoopDiagnostic())
-        util::nativeLog("coop-player read ok: capacity=%u occupied=%u local-area=%u other=%u same-area=%u shown=%u map-scale=%.6f\n",
-                        capacity, occupiedEntries, localArea, otherEntries, sameAreaEntries, next.count, mapScale);
+        util::nativeLog("coop-player read ok: capacity=%u occupied=%u main-player-matches=%u local-area=%u other=%u same-area=%u shown=%u map-scale=%.6f\n",
+                        capacity, occupiedEntries, localMatches, localArea, otherEntries, sameAreaEntries, next.count, mapScale);
     return true;
 }
 } // namespace er
