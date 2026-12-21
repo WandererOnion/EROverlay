@@ -78,6 +78,21 @@ typedef struct {
     uint32_t repositoryGroups;
 } ERGameLayout;
 
+#define ER_COOP_PLAYER_CAPACITY 16
+
+typedef struct {
+    float mapX;
+    float mapY;
+    float facingX;
+    float facingY;
+} ERCoopPlayer;
+
+typedef struct {
+    uint32_t size;
+    uint32_t count;
+    ERCoopPlayer players[ER_COOP_PLAYER_CAPACITY];
+} ERCoopPlayerList;
+
 typedef struct {
     uint32_t size;
     uint32_t version;
@@ -114,6 +129,9 @@ typedef struct {
     // Independent of map/resource readiness; safe to query on render. False
     // means the display state is not initialized/validated: callers must hide.
     bool (*readDisplayState)(ERDisplayState *state);
+    // Appended, size-gated snapshot of remote player positions. The core
+    // reads game-owned objects and returns copied map coordinates only.
+    bool (*readCoopPlayers)(const ERMapState *mapState, ERCoopPlayerList *players);
 } EROverlayNativeAPI;
 
 #define ER_NATIVE_API_V1_SIZE offsetof(EROverlayNativeAPI, readGameLayout)
