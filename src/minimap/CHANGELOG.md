@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Add `[markers] others` to show NPCs, placed stamps and other points added by map mods. Disabled by default; quest targets remain controlled by the landmark setting.
 - Support Map for Goblins markers, including DLL edition 2.1.7 and later. With `others` enabled, icons, colors, category switches and visibility after collecting items or defeating enemies follow the mod's settings.
+- Add optional `[markers] coop_players` blue directional arrows for active remote player characters in the same game area.
 
 #### Changed
 
