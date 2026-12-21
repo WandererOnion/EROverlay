@@ -47,7 +47,8 @@ struct WorldChrVector4 {
 constexpr uintptr_t WORLD_CHR_MAN_PLAYER_SET = 0x10EE0; // WorldChrMan::player_chr_set
 constexpr uintptr_t CHR_SET_CAPACITY = 0x10;                // ChrSet::capacity
 constexpr uintptr_t CHR_SET_ENTRIES = 0x18;                 // ChrSet::entries
-constexpr uintptr_t CHR_INS_BLOCK_ID = 0x30;                // ChrIns::block_id
+constexpr uintptr_t CHR_INS_BLOCK_ID = 0x30;                // ChrIns::block_id (remote players)
+constexpr uintptr_t PLAYER_INS_CURRENT_BLOCK_ID = 0x6D0;    // PlayerIns::current_block_id (local player)
 constexpr uintptr_t CHR_INS_CTRL = 0x58;                    // ChrIns::chr_ctrl
 constexpr uintptr_t CHR_CTRL_PHYSICS_MODEL = 0x1B0;         // ChrCtrl::physics_model_matrix
 constexpr size_t WORLD_CHR_MAX_ENTRIES = 256;
@@ -549,7 +550,7 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
             if (localChr && localChr != entry.chr)
                 return false;
             localChr = entry.chr;
-            if (!readGame(entry.chr + CHR_INS_BLOCK_ID, localBlock))
+            if (!readGame(entry.chr + PLAYER_INS_CURRENT_BLOCK_ID, localBlock))
                 return false;
         }
     }
@@ -587,11 +588,12 @@ bool GameFiles::readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &pl
             continue;
 
         // Havok and block-space displacements use the same metre scale.
-        // The map's Y axis points south, opposite to world-space Z.
+        // The minimap's second coordinate follows world-space Z.
         const float mapX = mapState.x + position.x - localPosition.x;
-        const float mapY = mapState.y - (position.z - localPosition.z);
+        const float mapY = mapState.y + position.z - localPosition.z;
+        // Characters face along the negative model Z axis.
         float facingX = -direction.x;
-        float facingY = direction.z;
+        float facingY = -direction.z;
         const float facingLength = std::sqrt(facingX * facingX + facingY * facingY);
         if (!std::isfinite(mapX) || !std::isfinite(mapY) ||
             std::abs(mapX) > 100000.f || std::abs(mapY) > 100000.f ||
