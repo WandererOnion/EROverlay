@@ -24,6 +24,7 @@ public:
     [[nodiscard]] uintptr_t findParamTable(uint32_t group) const;
     [[nodiscard]] bool readEventFlag(uint32_t id) const;
     [[nodiscard]] bool readGameLayout(ERGameLayout &layout) const;
+    [[nodiscard]] bool readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &players);
 
 private:
     friend struct NativeFileVerifier;
