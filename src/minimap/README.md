@@ -21,6 +21,7 @@ The minimap and its resource-loading status hide during loading/game logos and w
 - Death and numbered beacon markers are enabled, following rune recovery and in-game removal.
 - Terrain follows your obtained map fragments.
 - NPCs, placed stamps and other points added by map mods are hidden by default; set `others = true` in `[markers]` to show them.
+- Active remote player characters in the same game area appear as blue directional arrows; this version does not distinguish co-op partners from invaders or show player names.
 
 Edit `configs/minimap.ini` with a text editor, save as UTF-8 and restart the game. The core reads the file when loading; rebuilding the renderer alone does not reload the file. Put comments on separate lines starting with `#` or `;`. Use `true` and `false` for switches.
 
@@ -69,6 +70,7 @@ cycle = F8
 | `[markers] death` | `true` | Show uncollected dropped runes on their map layer |
 | `[markers] beacons` | `true` | Show world-map beacons 1–5, preserving their numbers |
 | `[markers] others` | `false` | Show NPCs, placed stamps and other points added by map mods, following the game's display conditions |
+| `[markers] coop_players` | `true` | Show remote players in the same game area as blue directional arrows; co-op/invader distinction and names are not available yet |
 
 Fully revealed terrain changes only the minimap display. It does not grant fragments, edit saves or discover graces and landmarks. Place and delete beacons in the game's world map; the minimap follows them.
 
