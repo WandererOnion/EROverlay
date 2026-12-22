@@ -23,7 +23,7 @@ std::array<uint8_t, 96> memoSave{};
 std::array<uint8_t, 1600> memoSlots{};
 std::array<uint8_t, 64> surfaceConversion{}, surfaceTreeHead{}, surfaceTreeNode{};
 std::array<uint8_t, 64> dlcConversion{}, dlcTreeHead{}, dlcTreeNode{};
-ERCoopWorldPlayerList coopWorld{};
+ERCoopWorldPlayerListEx coopWorld{};
 uint32_t coopWorldReadCount = 0;
 uintptr_t menuPointer = reinterpret_cast<uintptr_t>(menu.data());
 ERMapState state{};
@@ -135,7 +135,7 @@ int main() {
     coopWorld.localWorldX = 128.f;
     coopWorld.localWorldZ = 128.f;
     coopWorld.players[0] = {0x1E010200, 138.f, 148.f, 0.f, 1.f, ER_COOP_CHR_TYPE_WHITE_PHANTOM};
-    native.readCoopWorldPlayers = [](const ERMapState *, ERCoopWorldPlayerList *out) {
+    native.readCoopWorldPlayersEx = [](const ERMapState *, ERCoopWorldPlayerListEx *out) {
         if (!out)
             return false;
         ++coopWorldReadCount;
@@ -363,5 +363,5 @@ int main() {
         return 21;
     er::minimap::nativeApi = nullptr;
     std::puts(
-        "PASS: production view reads, deaths, surface/dungeon/underground/DLC player projection, plane filtering, marker conversion, NPC/mod point visibility, quest landmarks, text-driven removal, cache reconfiguration, Home and invalidation.");
+        "PASS: production view reads, deaths, surface/dungeon/underground/DLC player projection, plane filtering, hostile/friendly/unknown co-op role classification, marker conversion, NPC/mod point visibility, quest landmarks, text-driven removal, cache reconfiguration, Home and invalidation.");
 }

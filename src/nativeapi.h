@@ -143,6 +143,8 @@ typedef struct {
     float localWorldZ;
     ERCoopWorldPlayerEx players[ER_COOP_PLAYER_CAPACITY];
 } ERCoopWorldPlayerListEx;
+static_assert(sizeof(ERCoopWorldPlayer) == 20);
+static_assert(offsetof(ERCoopWorldPlayerEx, chrType) == sizeof(ERCoopWorldPlayer));
 
 typedef struct {
     uint32_t size;

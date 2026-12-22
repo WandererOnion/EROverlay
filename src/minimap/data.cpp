@@ -397,7 +397,7 @@ void Data::update() {
             }
             if (!readOk) {
                 logCoopUpdate("[Minimap] coop-player world-sample callback returned false");
-            } else if (remote.size < sizeof(ERCoopWorldPlayerList) || remote.count > ER_COOP_PLAYER_CAPACITY) {
+            } else if (remote.size < sizeof(ERCoopWorldPlayerListEx) || remote.count > ER_COOP_PLAYER_CAPACITY) {
                 logCoopUpdate("[Minimap] coop-player world snapshot returned an invalid size/count");
             } else {
                 // Re-read the map origin immediately after sampling characters.
