@@ -292,6 +292,19 @@ bool hiddenByGame() {
 }
 
 void Data::update() {
+    struct SlowUpdateProfiler {
+        uint64_t started = GetTickCount64();
+        ~SlowUpdateProfiler() {
+            const uint64_t elapsed = GetTickCount64() - started;
+            if (elapsed >= 100) {
+                char message[96]{};
+                std::snprintf(message, sizeof(message), "[Minimap] slow update: %llu ms",
+                              static_cast<unsigned long long>(elapsed));
+                logCoopUpdate(message);
+            }
+        }
+    };
+    [[maybe_unused]] SlowUpdateProfiler profiler;
     MapSnapshot next;
     const bool showOthers = showOthers_.load(std::memory_order_relaxed);
     const bool showCoopPlayers = showCoopPlayers_.load(std::memory_order_relaxed);
@@ -308,6 +321,9 @@ void Data::update() {
         conversions_.clear();
         conversionGeneration_ = next.state.generation;
     }
+
+    // Reuse this converter for both co-op projections and native map decorations.
+    MapConverter converter(view, layout.mapMask, conversions_);
 
     // The plugin update hook runs at 60 Hz. Sampling the game's full player
     // ChrSet on every tick adds avoidable synchronous memory reads to the
@@ -342,8 +358,7 @@ void Data::update() {
         coopContextKnown_ = false;
     } else if (now >= coopNextSample_) {
         constexpr uint64_t COOP_SAMPLE_INTERVAL_MS = 50;
-        const uint64_t sampleStarted = GetTickCount64();
-        coopNextSample_ = sampleStarted + COOP_SAMPLE_INTERVAL_MS;
+        coopNextSample_ = now + COOP_SAMPLE_INTERVAL_MS;
         coopCache_.clear();
         coopCacheValid_ = false;
 
@@ -378,7 +393,6 @@ void Data::update() {
                     // Surface and underground use plane 60; the Shadow Realm uses 61.
                     // Do not project players from another world-map plane.
                     const uint8_t mapArea = anchorState.mapId == 10 ? 61 : 60;
-                    MapConverter converter(view, layout.mapMask, conversions_);
                     float localMapX = 0.f, localMapY = 0.f;
                     if (!converter.convert(remote.localRawBlockId, remote.localWorldX, remote.localWorldZ,
                                             localMapX, localMapY, mapArea)) {
@@ -439,14 +453,6 @@ void Data::update() {
             logCoopUpdate("[Minimap] coop-player collection skipped: native API callback is unavailable");
         }
 
-        const uint64_t sampleElapsed = GetTickCount64() - sampleStarted;
-        if (sampleElapsed >= 100) {
-            char message[160]{};
-            std::snprintf(message, sizeof(message),
-                          "[Minimap] slow coop-player refresh: %llu ms, cached-markers=%zu",
-                          static_cast<unsigned long long>(sampleElapsed), coopCache_.size());
-            logCoopUpdate(message);
-        }
     }
     if (showCoopPlayers && coopCacheValid_)
         next.coopPlayers = coopCache_;

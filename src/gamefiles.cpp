@@ -812,13 +812,11 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
     if (!localChr || localChr < 0x10000)
         return fail("WorldChrMan::main_player is null or unreadable");
     uint32_t localBlock = UINT32_MAX;
-    uint32_t occupiedEntries = 0;
     uint32_t localMatches = 0;
     for (size_t i = 0; i < capacity; ++i) {
         const auto &entry = before[i];
         if (!entry.chr)
             continue;
-        ++occupiedEntries;
         if (entry.chr == localChr)
             ++localMatches;
     }
@@ -846,12 +844,10 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
     if (!(next.localRawBlockId >> 24) || (next.localRawBlockId >> 24) == 0xFF)
         return fail("local PlayerIns block ID has an invalid map area");
 
-    uint32_t otherEntries = 0;
     for (size_t i = 0; i < capacity && next.count < ER_COOP_PLAYER_CAPACITY; ++i) {
         const auto &entry = before[i];
         if (!entry.chr || entry.chr == localChr)
             continue;
-        ++otherEntries;
 
         uint32_t block = UINT32_MAX;
         if (!readGame(entry.chr + CHR_INS_BLOCK_ID, block) || block == UINT32_MAX)

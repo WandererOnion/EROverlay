@@ -24,6 +24,7 @@ std::array<uint8_t, 1600> memoSlots{};
 std::array<uint8_t, 64> surfaceConversion{}, surfaceTreeHead{}, surfaceTreeNode{};
 std::array<uint8_t, 64> dlcConversion{}, dlcTreeHead{}, dlcTreeNode{};
 ERCoopWorldPlayerList coopWorld{};
+uint32_t coopWorldReadCount = 0;
 uintptr_t menuPointer = reinterpret_cast<uintptr_t>(menu.data());
 ERMapState state{};
 ERDisplayState display{};
@@ -137,6 +138,7 @@ int main() {
     native.readCoopWorldPlayers = [](const ERMapState *, ERCoopWorldPlayerList *out) {
         if (!out)
             return false;
+        ++coopWorldReadCount;
         *out = coopWorld;
         return true;
     };
@@ -149,6 +151,10 @@ int main() {
         first.decorations[0].y != 128 || first.decorations[0].iconId != 3 || first.decorations[0].cleared ||
         first.coopPlayers.size() != 1 || std::abs(first.coopPlayers[0].x - 148.f) > .001f || std::abs(first.coopPlayers[0].y - 88.f) > .001f)
         return 1;
+
+    data.update();
+    if (coopWorldReadCount != 1 || data.snapshot().coopPlayers.size() != 1)
+        return 26; // The 20 Hz cache must avoid another full ChrSet read on the next 60 Hz tick.
 
     // A remote player in another legacy-map area is converted onto the local
     // surface plane, even though the raw block area differs from the host.
