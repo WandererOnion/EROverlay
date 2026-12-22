@@ -531,11 +531,15 @@ struct GameFiles::Impl {
                 for (auto it = items.begin(); it != items.end();) {
                     auto &item = *it->second;
                     auto status = item.status.load(std::memory_order_acquire);
-                    if (util::nativeLogEnabled() && !item.logged && status != ER_FILE_PENDING && status != ER_FILE_QUEUED) {
+                    // Successful tile/atlas reads are routine and can occur
+                    // hundreds of times while exploring. Keep the log focused
+                    // on failures rather than writing one line per asset.
+                    if (util::nativeLogEnabled() && !item.logged &&
+                        (status == ER_FILE_FAILED || status == ER_FILE_UNSUPPORTED)) {
                         size_t bytes = 0;
                         for (const auto &part: item.parts)
                             bytes += part.size;
-                        util::nativeLog("file-complete path=%ls status=%d native=%d bytes=%zu\n", item.path.c_str(), int(status), item.nativeStatus, bytes);
+                        util::nativeLog("file-failed path=%ls status=%d native=%d bytes=%zu\n", item.path.c_str(), int(status), item.nativeStatus, bytes);
                         item.logged = true;
                     }
                     if (status == ER_FILE_QUEUED) {
@@ -566,8 +570,8 @@ struct GameFiles::Impl {
                 ReadRequest request{item->path.c_str(), allocator, 128, complete, nullptr, item.get(), item->flags, 0, 0, 0, 0};
                 int result = submit(reinterpret_cast<void *>(manager), &item->nativeId, &request);
                 item->submitted = result == 0;
-                util::nativeLog("file-submit path=%ls id=%llx result=%d\n", item->path.c_str(), static_cast<unsigned long long>(item->nativeId), result);
                 if (result != 0) {
+                    util::nativeLog("file-submit-failed path=%ls result=%d\n", item->path.c_str(), result);
                     item->nativeId = 0;
                     item->nativeStatus = result;
                     item->status.store(ER_FILE_FAILED, std::memory_order_release);
@@ -834,16 +838,9 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
         position = vectors[1];
         return true;
     };
-    WorldChrVector4 localDirection{}, localPosition{};
-    if (!readPhysics(localChr, localDirection, localPosition) ||
-        !std::isfinite(localPosition.x) || !std::isfinite(localPosition.z))
-        return fail("local player physics model matrix is unreadable");
-
     ERCoopWorldPlayerList next{};
     next.size = sizeof(next);
     next.localRawBlockId = localBlock & 0xFFFFFF00u;
-    next.localWorldX = localPosition.x;
-    next.localWorldZ = localPosition.z;
     if (!(next.localRawBlockId >> 24) || (next.localRawBlockId >> 24) == 0xFF)
         return fail("local PlayerIns block ID has an invalid map area");
 
@@ -886,6 +883,15 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
         facingY /= facingLength;
         next.players[next.count++] = {rawBlockId, position.x, position.z, facingX, facingY};
     }
+
+    // Sample the local player's physics last, so its position is as close as
+    // possible to the remote-player samples and the subsequent map-origin read.
+    WorldChrVector4 localDirection{}, localPosition{};
+    if (!readPhysics(localChr, localDirection, localPosition) ||
+        !std::isfinite(localPosition.x) || !std::isfinite(localPosition.z))
+        return fail("local player physics model matrix is unreadable");
+    next.localWorldX = localPosition.x;
+    next.localWorldZ = localPosition.z;
 
     // Validate membership/layout but ignore flags and padding: those fields
     // may change while characters are updated and are irrelevant to identity.
