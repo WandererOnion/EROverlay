@@ -309,7 +309,7 @@ void Renderer::drawPlayerMarker(const PlayerMarkerInfo &marker, Point center, fl
     draw->AddText(font, size, position, color, text);
 }
 
-void Renderer::drawCoopPlayer(Point center, float facingX, float facingY) {
+void Renderer::drawCoopPlayer(Point center, float facingX, float facingY, bool hostile) {
     if (!std::isfinite(center.x) || !std::isfinite(center.y) ||
         !std::isfinite(facingX) || !std::isfinite(facingY))
         return;
@@ -331,8 +331,10 @@ void Renderer::drawCoopPlayer(Point center, float facingX, float facingY) {
     const ImVec2 right(rear.x - perpendicular.x * radius * 0.62f, rear.y - perpendicular.y * radius * 0.62f);
     const int alpha = std::clamp(int(currentAlpha_ * 255.f), 0, 255);
     auto *draw = ImGui::GetWindowDrawList();
-    draw->AddTriangleFilled(tip, left, right, IM_COL32(65, 175, 255, alpha));
-    draw->AddTriangle(tip, left, right, IM_COL32(8, 35, 75, alpha), 1.0f);
+    const ImU32 fillColor = hostile ? IM_COL32(235, 55, 65, alpha) : IM_COL32(65, 175, 255, alpha);
+    const ImU32 outlineColor = hostile ? IM_COL32(75, 12, 18, alpha) : IM_COL32(8, 35, 75, alpha);
+    draw->AddTriangleFilled(tip, left, right, fillColor);
+    draw->AddTriangle(tip, left, right, outlineColor, 1.0f);
 }
 
 void Renderer::drawTile(const TileView &tile, Point player, float cosine, float sine) {
@@ -484,7 +486,7 @@ void Renderer::renderContent(const MapSnapshot &snapshot) {
                 }
                 const float facingX = teammate.facingX * cosine - teammate.facingY * sine;
                 const float facingY = teammate.facingX * sine + teammate.facingY * cosine;
-                drawCoopPlayer(screen, facingX, facingY);
+                drawCoopPlayer(screen, facingX, facingY, teammate.hostile);
             }
     } else
         drawPlayer();

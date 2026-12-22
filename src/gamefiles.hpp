@@ -26,6 +26,7 @@ public:
     [[nodiscard]] bool readGameLayout(ERGameLayout &layout) const;
     [[nodiscard]] bool readCoopPlayers(const ERMapState &mapState, ERCoopPlayerList &players); // Legacy same-area snapshot.
     [[nodiscard]] bool readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlayerList &players);
+    [[nodiscard]] bool readCoopWorldPlayersEx(const ERMapState &mapState, ERCoopWorldPlayerListEx &players);
 
 private:
     friend struct NativeFileVerifier;

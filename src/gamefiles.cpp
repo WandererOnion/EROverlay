@@ -331,6 +331,7 @@ constexpr uintptr_t WORLD_CHR_MAN_MAIN_PLAYER = 0x1E508; // WorldChrMan::main_pl
 constexpr uintptr_t CHR_SET_CAPACITY = 0x10;                // ChrSet::capacity
 constexpr uintptr_t CHR_SET_ENTRIES = 0x18;                 // ChrSet::entries
 constexpr uintptr_t CHR_INS_BLOCK_ID = 0x30;                // ChrIns::block_id (remote players)
+constexpr uintptr_t CHR_INS_CHR_TYPE = 0x68;                // ChrIns::chr_type (remote player role)
 constexpr uintptr_t PLAYER_INS_CURRENT_BLOCK_ID = 0x6D0;    // PlayerIns::current_block_id (local player)
 constexpr uintptr_t CHR_INS_CTRL = 0x58;                    // ChrIns::chr_ctrl
 constexpr uintptr_t CHR_CTRL_PHYSICS_MODEL = 0x1B0;         // ChrCtrl::physics_model_matrix
@@ -774,7 +775,7 @@ bool GameFiles::readGameLayout(ERGameLayout &layout) const {
     return true;
 }
 
-bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlayerList &players) {
+bool GameFiles::readCoopWorldPlayersEx(const ERMapState &mapState, ERCoopWorldPlayerListEx &players) {
     players = {};
     players.size = sizeof(players);
     auto fail = [&](const char *reason) {
@@ -838,7 +839,7 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
         position = vectors[1];
         return true;
     };
-    ERCoopWorldPlayerList next{};
+    ERCoopWorldPlayerListEx next{};
     next.size = sizeof(next);
     next.localRawBlockId = localBlock & 0xFFFFFF00u;
     if (!(next.localRawBlockId >> 24) || (next.localRawBlockId >> 24) == 0xFF)
@@ -873,6 +874,11 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
             (blockAfter & 0xFFFFFF00u) != rawBlockId)
             continue;
 
+        // chr_type is a 32-bit enum in ChrIns. If it cannot be read, keep the
+        // marker but treat its role as unknown rather than guessing hostile.
+        int32_t chrType = -1;
+        (void)readGame(entry.chr + CHR_INS_CHR_TYPE, chrType);
+
         // Characters face along model -Z; convert that vector to map axes.
         float facingX = -direction.x;
         float facingY = direction.z;
@@ -881,7 +887,7 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
             continue;
         facingX /= facingLength;
         facingY /= facingLength;
-        next.players[next.count++] = {rawBlockId, position.x, position.z, facingX, facingY};
+        next.players[next.count++] = {rawBlockId, position.x, position.z, facingX, facingY, chrType};
     }
 
     // Sample the local player's physics last, so its position is as close as
@@ -923,6 +929,26 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
     }
 
     players = next;
+    return true;
+}
+
+bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlayerList &players) {
+    players = {};
+    players.size = sizeof(players);
+    ERCoopWorldPlayerListEx extended{};
+    extended.size = sizeof(extended);
+    if (!readCoopWorldPlayersEx(mapState, extended) ||
+        extended.size < sizeof(extended) || extended.count > ER_COOP_PLAYER_CAPACITY)
+        return false;
+
+    players.count = extended.count;
+    players.localRawBlockId = extended.localRawBlockId;
+    players.localWorldX = extended.localWorldX;
+    players.localWorldZ = extended.localWorldZ;
+    for (uint32_t i = 0; i < extended.count; ++i) {
+        const auto &source = extended.players[i];
+        players.players[i] = {source.rawBlockId, source.worldX, source.worldZ, source.facingX, source.facingY};
+    }
     return true;
 }
 

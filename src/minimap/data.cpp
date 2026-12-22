@@ -51,6 +51,12 @@ void logCoopUpdate(const char *message) {
     if (shouldLogCoopUpdate() && nativeApi && nativeApi->log)
         nativeApi->log(message);
 }
+constexpr bool hostileCoopChrType(int32_t chrType) noexcept {
+    return chrType == ER_COOP_CHR_TYPE_DUELIST ||
+           chrType == ER_COOP_CHR_TYPE_BLOODY_FINGER ||
+           chrType == ER_COOP_CHR_TYPE_RECUSANT ||
+           chrType == ER_COOP_CHR_TYPE_FESTERING_BLOODY_FINGER;
+}
 // CSMenuMarkersSaveData reserves ten records (RVA 0x81A550), while the
 // ordinary placement path limits active numbered beacons to five (0x887440).
 constexpr size_t PLAYER_MARKER_LIMIT = 5;
@@ -349,20 +355,46 @@ void Data::update() {
         coopCache_.clear();
         coopCacheValid_ = false;
 
-        auto appendPlayer = [&](float x, float y, float facingX, float facingY) {
+        auto appendPlayer = [&](float x, float y, float facingX, float facingY, bool hostile = false) {
             if (std::isfinite(x) && std::isfinite(y) &&
                 std::isfinite(facingX) && std::isfinite(facingY) &&
                 std::abs(x) <= 100000.f && std::abs(y) <= 100000.f)
-                coopCache_.push_back({x, y, facingX, facingY});
+                coopCache_.push_back({x, y, facingX, facingY, hostile});
         };
+        const bool hasWorldReaderEx =
+            nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopWorldPlayersEx) + sizeof(nativeApi->readCoopWorldPlayersEx) &&
+            nativeApi->readCoopWorldPlayersEx;
         const bool hasWorldReader =
             nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopWorldPlayers) + sizeof(nativeApi->readCoopWorldPlayers) &&
             nativeApi->readCoopWorldPlayers;
 
-        if (hasWorldReader) {
-            ERCoopWorldPlayerList remote{};
+        if (hasWorldReaderEx || hasWorldReader) {
+            ERCoopWorldPlayerListEx remote{};
             remote.size = sizeof(remote);
-            const bool readOk = nativeApi->readCoopWorldPlayers(&next.state, &remote);
+            bool readOk = false;
+            if (hasWorldReaderEx) {
+                readOk = nativeApi->readCoopWorldPlayersEx(&next.state, &remote);
+            } else {
+                // Compatibility with a core that exposes the original world
+                // snapshot only: its players remain blue because role data is
+                // not available through that older callback.
+                ERCoopWorldPlayerList legacy{};
+                legacy.size = sizeof(legacy);
+                readOk = nativeApi->readCoopWorldPlayers(&next.state, &legacy);
+                if (readOk && legacy.size >= sizeof(legacy) && legacy.count <= ER_COOP_PLAYER_CAPACITY) {
+                    remote.count = legacy.count;
+                    remote.localRawBlockId = legacy.localRawBlockId;
+                    remote.localWorldX = legacy.localWorldX;
+                    remote.localWorldZ = legacy.localWorldZ;
+                    for (uint32_t i = 0; i < legacy.count; ++i) {
+                        const auto &player = legacy.players[i];
+                        remote.players[i] = {player.rawBlockId, player.worldX, player.worldZ,
+                                             player.facingX, player.facingY, -1};
+                    }
+                } else if (readOk) {
+                    remote.size = 0;
+                }
+            }
             if (!readOk) {
                 logCoopUpdate("[Minimap] coop-player world-sample callback returned false");
             } else if (remote.size < sizeof(ERCoopWorldPlayerList) || remote.count > ER_COOP_PLAYER_CAPACITY) {
@@ -412,7 +444,7 @@ void Data::update() {
                             // origin sampled immediately after the character data.
                             const float x = anchorState.x + mapX - localMapX;
                             const float y = anchorState.y + mapY - localMapY;
-                            appendPlayer(x, y, player.facingX, player.facingY);
+                            appendPlayer(x, y, player.facingX, player.facingY, hostileCoopChrType(player.chrType));
                         }
                         // A valid empty result is cached too (for example, solo play).
                         coopCacheValid_ = true;

@@ -46,6 +46,7 @@ struct MemoMarkerInfo {
 struct CoopPlayerInfo {
     float x = 0, y = 0;
     float facingX = 0, facingY = 0;
+    bool hostile = false;
 };
 template<typename T, size_t Capacity>
 class MapMarkers {

@@ -25,7 +25,7 @@ private:
     void selectPreset(size_t index);
     void drawRecipe(const IconRecipe *recipe, Point center, float scale, float angle = 0);
     void drawPlayerMarker(const PlayerMarkerInfo &marker, Point center, float scale);
-    void drawCoopPlayer(Point center, float facingX, float facingY);
+    void drawCoopPlayer(Point center, float facingX, float facingY, bool hostile);
     void drawTile(const TileView &tile, Point player, float cosMap, float sinMap);
     void renderContent(const MapSnapshot &snapshot);
     void composite(float alpha);

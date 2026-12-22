@@ -112,6 +112,38 @@ typedef struct {
     ERCoopWorldPlayer players[ER_COOP_PLAYER_CAPACITY];
 } ERCoopWorldPlayerList;
 
+// Elden Ring ChrIns::chr_type values used to distinguish player roles.
+// Unlisted/unknown values stay neutral (blue) in the minimap.
+typedef enum {
+    ER_COOP_CHR_TYPE_LOCAL = 0,
+    ER_COOP_CHR_TYPE_WHITE_PHANTOM = 1,
+    ER_COOP_CHR_TYPE_DUELIST = 2,
+    ER_COOP_CHR_TYPE_BLOODY_FINGER = 15,
+    ER_COOP_CHR_TYPE_RECUSANT = 16,
+    ER_COOP_CHR_TYPE_BLUE_PHANTOM = 17,
+    ER_COOP_CHR_TYPE_FESTERING_BLOODY_FINGER = 18
+} ERCoopChrType;
+
+// Identity-aware extension of ERCoopWorldPlayer. The original structure and
+// callback remain unchanged for already-built plugins.
+typedef struct {
+    uint32_t rawBlockId;
+    float worldX;
+    float worldZ;
+    float facingX;
+    float facingY;
+    int32_t chrType; // ChrIns::chr_type at +0x68.
+} ERCoopWorldPlayerEx;
+
+typedef struct {
+    uint32_t size;
+    uint32_t count;
+    uint32_t localRawBlockId;
+    float localWorldX;
+    float localWorldZ;
+    ERCoopWorldPlayerEx players[ER_COOP_PLAYER_CAPACITY];
+} ERCoopWorldPlayerListEx;
+
 typedef struct {
     uint32_t size;
     uint32_t version;
@@ -154,6 +186,8 @@ typedef struct {
     // Newer minimap path: copy raw world samples so its native MapConverter
     // can project cross-area/dungeon players into the active world-map layer.
     bool (*readCoopWorldPlayers)(const ERMapState *mapState, ERCoopWorldPlayerList *players);
+    // Identity-aware player snapshot; appended to preserve older native API layouts.
+    bool (*readCoopWorldPlayersEx)(const ERMapState *mapState, ERCoopWorldPlayerListEx *players);
 } EROverlayNativeAPI;
 
 #define ER_NATIVE_API_V1_SIZE offsetof(EROverlayNativeAPI, readGameLayout)

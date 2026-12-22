@@ -167,6 +167,9 @@ const EROverlayNativeAPI *getEROverlayNativeAPI(uint32_t version) {
         },
         [](const ERMapState *mapState, ERCoopWorldPlayerList *players) {
             return mapState && players && er::gGameFiles && er::gGameFiles->readCoopWorldPlayers(*mapState, *players);
+        },
+        [](const ERMapState *mapState, ERCoopWorldPlayerListEx *players) {
+            return mapState && players && er::gGameFiles && er::gGameFiles->readCoopWorldPlayersEx(*mapState, *players);
         }
     };
     return &native;

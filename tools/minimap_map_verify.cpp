@@ -134,7 +134,7 @@ int main() {
     coopWorld.localRawBlockId = 0x3C1C4000;
     coopWorld.localWorldX = 128.f;
     coopWorld.localWorldZ = 128.f;
-    coopWorld.players[0] = {0x1E010200, 138.f, 148.f, 0.f, 1.f};
+    coopWorld.players[0] = {0x1E010200, 138.f, 148.f, 0.f, 1.f, ER_COOP_CHR_TYPE_WHITE_PHANTOM};
     native.readCoopWorldPlayers = [](const ERMapState *, ERCoopWorldPlayerList *out) {
         if (!out)
             return false;
@@ -149,12 +149,33 @@ int main() {
     auto first = data.snapshot();
     if (!first.valid || !first.state.deathValid || first.state.underground != 0 || first.state.deathMapId != 0 || first.decorations.size() != 1 || first.decorations[0].x != 128 ||
         first.decorations[0].y != 128 || first.decorations[0].iconId != 3 || first.decorations[0].cleared ||
-        first.coopPlayers.size() != 1 || std::abs(first.coopPlayers[0].x - 148.f) > .001f || std::abs(first.coopPlayers[0].y - 88.f) > .001f)
+        first.coopPlayers.size() != 1 || std::abs(first.coopPlayers[0].x - 148.f) > .001f || std::abs(first.coopPlayers[0].y - 88.f) > .001f ||
+        first.coopPlayers[0].hostile)
         return 1;
 
     data.update();
     if (coopWorldReadCount != 1 || data.snapshot().coopPlayers.size() != 1)
         return 26; // The 20 Hz cache must avoid another full ChrSet read on the next 60 Hz tick.
+
+    // Explicitly hostile roles are red; known friendly and unknown roles stay blue.
+    for (int32_t type : {ER_COOP_CHR_TYPE_DUELIST, ER_COOP_CHR_TYPE_BLOODY_FINGER,
+                         ER_COOP_CHR_TYPE_RECUSANT, ER_COOP_CHR_TYPE_FESTERING_BLOODY_FINGER}) {
+        coopWorld.players[0].chrType = type;
+        ++state.generation;
+        data.update();
+        const auto role = data.snapshot().coopPlayers;
+        if (role.size() != 1 || !role[0].hostile)
+            return 27;
+    }
+    for (int32_t type : {ER_COOP_CHR_TYPE_WHITE_PHANTOM, ER_COOP_CHR_TYPE_BLUE_PHANTOM, -1, 99}) {
+        coopWorld.players[0].chrType = type;
+        ++state.generation;
+        data.update();
+        const auto role = data.snapshot().coopPlayers;
+        if (role.size() != 1 || role[0].hostile)
+            return 28;
+    }
+    coopWorld.players[0].chrType = ER_COOP_CHR_TYPE_WHITE_PHANTOM;
 
     // A remote player in another legacy-map area is converted onto the local
     // surface plane, even though the raw block area differs from the host.
