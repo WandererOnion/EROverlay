@@ -827,9 +827,12 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
 
     auto readPhysics = [](uintptr_t chr, WorldChrVector4 &direction, WorldChrVector4 &position) {
         const uintptr_t ctrl = pointer(chr + CHR_INS_CTRL);
-        return ctrl &&
-               readGame(ctrl + CHR_CTRL_PHYSICS_MODEL + 0x20, direction) &&
-               readGame(ctrl + CHR_CTRL_PHYSICS_MODEL + 0x30, position);
+        WorldChrVector4 vectors[2]{};
+        if (!ctrl || !readGame(ctrl + CHR_CTRL_PHYSICS_MODEL + 0x20, vectors))
+            return false;
+        direction = vectors[0];
+        position = vectors[1];
+        return true;
     };
     WorldChrVector4 localDirection{}, localPosition{};
     if (!readPhysics(localChr, localDirection, localPosition) ||
@@ -863,6 +866,14 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
         if (!readPhysics(entry.chr, direction, position) ||
             !std::isfinite(position.x) || !std::isfinite(position.z) ||
             !std::isfinite(direction.x) || !std::isfinite(direction.z))
+            continue;
+
+        // A network/area transition can update ChrIns::block_id independently
+        // of the physics matrix. Discard a torn sample instead of converting
+        // fresh coordinates with a stale area/grid key.
+        uint32_t blockAfter = UINT32_MAX;
+        if (!readGame(entry.chr + CHR_INS_BLOCK_ID, blockAfter) ||
+            (blockAfter & 0xFFFFFF00u) != rawBlockId)
             continue;
 
         // Characters face along model -Z; convert that vector to map axes.
