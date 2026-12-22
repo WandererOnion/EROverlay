@@ -112,6 +112,16 @@ private:
     // Update-thread only: conversion trees are static within a game context.
     MapConversionCache conversions_;
     uint64_t conversionGeneration_ = 0;
+    // Remote-player memory reads are sampled at 20 Hz; mapped positions are absolute map coordinates.
+    CoopMarkers coopCache_;
+    uint64_t coopNextSample_ = 0;
+    uint64_t coopGeneration_ = 0;
+    uintptr_t coopView_ = 0;
+    uint32_t coopRawMapId_ = 0;
+    int32_t coopMapId_ = -1;
+    int32_t coopUnderground_ = -1;
+    bool coopContextKnown_ = false;
+    bool coopCacheValid_ = false;
     std::array<uint64_t, 7> diagnosticCounts_{}; // Update-thread only; log changed marker/resource counts.
 };
 extern Data gData;

@@ -41,7 +41,7 @@ bool shouldLogCoopUpdate() {
     static std::atomic<uint64_t> last{0};
     const uint64_t now = GetTickCount64();
     uint64_t previous = last.load(std::memory_order_relaxed);
-    while (now >= previous + 1500) {
+    while (now >= previous + 30000) {
         if (last.compare_exchange_weak(previous, now, std::memory_order_relaxed))
             return true;
     }
@@ -308,15 +308,55 @@ void Data::update() {
         conversions_.clear();
         conversionGeneration_ = next.state.generation;
     }
-    // Reuse the same native map conversion trees that the minimap uses for
-    // graces, landmarks and MapForGoblins points.
-    MapConverter converter(view, layout.mapMask, conversions_);
+
+    // The plugin update hook runs at 60 Hz. Sampling the game's full player
+    // ChrSet on every tick adds avoidable synchronous memory reads to the
+    // overlay thread. Refresh remote coordinates at 20 Hz and reuse the last
+    // mapped absolute positions between samples.
+    auto sameCoopContext = [&](const ERMapState &state) {
+        return state.generation == next.state.generation && state.viewModel == next.state.viewModel &&
+               state.rawMapId == next.state.rawMapId && state.mapId == next.state.mapId &&
+               state.underground == next.state.underground;
+    };
+    const uint64_t now = GetTickCount64();
+    const bool coopContextChanged =
+        !coopContextKnown_ || coopGeneration_ != next.state.generation || coopView_ != view ||
+        coopRawMapId_ != next.state.rawMapId || coopMapId_ != next.state.mapId ||
+        coopUnderground_ != next.state.underground;
+    if (coopContextChanged) {
+        coopCache_.clear();
+        coopCacheValid_ = false;
+        coopNextSample_ = 0;
+        coopContextKnown_ = true;
+        coopGeneration_ = next.state.generation;
+        coopView_ = view;
+        coopRawMapId_ = next.state.rawMapId;
+        coopMapId_ = next.state.mapId;
+        coopUnderground_ = next.state.underground;
+    }
+
     if (!showCoopPlayers) {
-        logCoopUpdate("[Minimap] coop-player collection disabled by [markers] coop_players=false");
-    } else {
+        coopCache_.clear();
+        coopCacheValid_ = false;
+        coopNextSample_ = 0;
+        coopContextKnown_ = false;
+    } else if (now >= coopNextSample_) {
+        constexpr uint64_t COOP_SAMPLE_INTERVAL_MS = 50;
+        const uint64_t sampleStarted = GetTickCount64();
+        coopNextSample_ = sampleStarted + COOP_SAMPLE_INTERVAL_MS;
+        coopCache_.clear();
+        coopCacheValid_ = false;
+
+        auto appendPlayer = [&](float x, float y, float facingX, float facingY) {
+            if (std::isfinite(x) && std::isfinite(y) &&
+                std::isfinite(facingX) && std::isfinite(facingY) &&
+                std::abs(x) <= 100000.f && std::abs(y) <= 100000.f)
+                coopCache_.push_back({x, y, facingX, facingY});
+        };
         const bool hasWorldReader =
             nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopWorldPlayers) + sizeof(nativeApi->readCoopWorldPlayers) &&
             nativeApi->readCoopWorldPlayers;
+
         if (hasWorldReader) {
             ERCoopWorldPlayerList remote{};
             remote.size = sizeof(remote);
@@ -326,63 +366,61 @@ void Data::update() {
             } else if (remote.size < sizeof(ERCoopWorldPlayerList) || remote.count > ER_COOP_PLAYER_CAPACITY) {
                 logCoopUpdate("[Minimap] coop-player world snapshot returned an invalid size/count");
             } else {
-                // Surface/underground share map area 60; the Shadow Realm uses 61.
-                // Never project a player from a different world-map plane onto this one.
-                const uint8_t mapArea = next.state.mapId == 10 ? 61 : 60;
-                float localMapX = 0.f, localMapY = 0.f;
-                if (!converter.convert(remote.localRawBlockId, remote.localWorldX, remote.localWorldZ,
-                                       localMapX, localMapY, mapArea)) {
-                    logCoopUpdate("[Minimap] local player block has no conversion to the active map plane; trying legacy same-area projection");
-                    if (nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopPlayers) + sizeof(nativeApi->readCoopPlayers) &&
-                        nativeApi->readCoopPlayers) {
-                        ERCoopPlayerList legacy{};
-                        legacy.size = sizeof(legacy);
-                        if (nativeApi->readCoopPlayers(&next.state, &legacy) &&
-                            legacy.size >= sizeof(ERCoopPlayerList) && legacy.count <= ER_COOP_PLAYER_CAPACITY) {
-                            for (uint32_t i = 0; i < legacy.count; ++i) {
-                                const auto &player = legacy.players[i];
-                                if (std::isfinite(player.mapX) && std::isfinite(player.mapY) &&
-                                    std::isfinite(player.facingX) && std::isfinite(player.facingY))
-                                    next.coopPlayers.push_back({player.mapX, player.mapY, player.facingX, player.facingY});
+                // Re-read the map origin immediately after sampling characters.
+                // The original state was acquired before the ChrSet scan; using
+                // it with newer physics coordinates could shift every teammate
+                // by the local player's movement during that interval.
+                ERMapState anchorState{};
+                if (!nativeApi->readMapState(&anchorState) || !sameCoopContext(anchorState)) {
+                    logCoopUpdate("[Minimap] coop-player sample discarded because map context changed during sampling");
+                } else {
+                    next.state = anchorState;
+                    // Surface and underground use plane 60; the Shadow Realm uses 61.
+                    // Do not project players from another world-map plane.
+                    const uint8_t mapArea = anchorState.mapId == 10 ? 61 : 60;
+                    MapConverter converter(view, layout.mapMask, conversions_);
+                    float localMapX = 0.f, localMapY = 0.f;
+                    if (!converter.convert(remote.localRawBlockId, remote.localWorldX, remote.localWorldZ,
+                                            localMapX, localMapY, mapArea)) {
+                        logCoopUpdate("[Minimap] local player block has no conversion to the active map plane");
+                        // Compatibility fallback for a game view that exposes no
+                        // usable conversion for the local block.
+                        if (nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopPlayers) + sizeof(nativeApi->readCoopPlayers) &&
+                            nativeApi->readCoopPlayers) {
+                            ERCoopPlayerList legacy{};
+                            legacy.size = sizeof(legacy);
+                            if (nativeApi->readCoopPlayers(&anchorState, &legacy) &&
+                                legacy.size >= sizeof(ERCoopPlayerList) && legacy.count <= ER_COOP_PLAYER_CAPACITY) {
+                                for (uint32_t i = 0; i < legacy.count; ++i) {
+                                    const auto &player = legacy.players[i];
+                                    appendPlayer(player.mapX, player.mapY, player.facingX, player.facingY);
+                                }
+                                coopCacheValid_ = true;
                             }
                         }
+                    } else {
+                        for (uint32_t i = 0; i < remote.count; ++i) {
+                            const auto &player = remote.players[i];
+                            if (!std::isfinite(player.worldX) || !std::isfinite(player.worldZ) ||
+                                !std::isfinite(player.facingX) || !std::isfinite(player.facingY))
+                                continue;
+                            float mapX = 0.f, mapY = 0.f;
+                            if (!converter.convert(player.rawBlockId, player.worldX, player.worldZ, mapX, mapY, mapArea))
+                                continue;
+                            // Store an absolute map position derived from a map
+                            // origin sampled immediately after the character data.
+                            const float x = anchorState.x + mapX - localMapX;
+                            const float y = anchorState.y + mapY - localMapY;
+                            appendPlayer(x, y, player.facingX, player.facingY);
+                        }
+                        // A valid empty result is cached too (for example, solo play).
+                        coopCacheValid_ = true;
                     }
-                } else {
-                    uint32_t converted = 0, noMapConversion = 0;
-                    for (uint32_t i = 0; i < remote.count; ++i) {
-                        const auto &player = remote.players[i];
-                        if (!std::isfinite(player.worldX) || !std::isfinite(player.worldZ) ||
-                            !std::isfinite(player.facingX) || !std::isfinite(player.facingY)) {
-                            ++noMapConversion;
-                            continue;
-                        }
-                        float mapX = 0.f, mapY = 0.f;
-                        if (!converter.convert(player.rawBlockId, player.worldX, player.worldZ, mapX, mapY, mapArea)) {
-                            ++noMapConversion;
-                            continue;
-                        }
-                        // Anchor the converted world position to the game's live local map
-                        // position so the player arrow and native map markers share an origin.
-                        const float x = next.state.x + mapX - localMapX;
-                        const float y = next.state.y + mapY - localMapY;
-                        if (!std::isfinite(x) || !std::isfinite(y) ||
-                            std::abs(x) > 100000.f || std::abs(y) > 100000.f) {
-                            ++noMapConversion;
-                            continue;
-                        }
-                        next.coopPlayers.push_back({x, y, player.facingX, player.facingY});
-                        ++converted;
-                    }
-                    char message[224]{};
-                    std::snprintf(message, sizeof(message),
-                                  "[Minimap] coop-player world snapshot: raw=%u converted=%u unmapped=%u map=%d plane=%u",
-                                  remote.count, converted, noMapConversion, next.state.mapId, mapArea);
-                    logCoopUpdate(message);
                 }
             }
         } else if (nativeApi->size >= offsetof(EROverlayNativeAPI, readCoopPlayers) + sizeof(nativeApi->readCoopPlayers) &&
                    nativeApi->readCoopPlayers) {
-            // Compatibility with cores that only expose the original same-area callback.
+            // Compatibility with cores that expose only the original same-area callback.
             ERCoopPlayerList remote{};
             remote.size = sizeof(remote);
             const bool readOk = nativeApi->readCoopPlayers(&next.state, &remote);
@@ -393,15 +431,25 @@ void Data::update() {
             } else {
                 for (uint32_t i = 0; i < remote.count; ++i) {
                     const auto &player = remote.players[i];
-                    if (std::isfinite(player.mapX) && std::isfinite(player.mapY) &&
-                        std::isfinite(player.facingX) && std::isfinite(player.facingY))
-                        next.coopPlayers.push_back({player.mapX, player.mapY, player.facingX, player.facingY});
+                    appendPlayer(player.mapX, player.mapY, player.facingX, player.facingY);
                 }
+                coopCacheValid_ = true;
             }
         } else {
             logCoopUpdate("[Minimap] coop-player collection skipped: native API callback is unavailable");
         }
+
+        const uint64_t sampleElapsed = GetTickCount64() - sampleStarted;
+        if (sampleElapsed >= 100) {
+            char message[160]{};
+            std::snprintf(message, sizeof(message),
+                          "[Minimap] slow coop-player refresh: %llu ms, cached-markers=%zu",
+                          static_cast<unsigned long long>(sampleElapsed), coopCache_.size());
+            logCoopUpdate(message);
+        }
     }
+    if (showCoopPlayers && coopCacheValid_)
+        next.coopPlayers = coopCache_;
     auto camera = pointer(addresses.fieldArea);
     camera = camera ? pointer(camera + 0x20) : 0;
     camera = camera ? pointer(camera + 0x18) : 0;

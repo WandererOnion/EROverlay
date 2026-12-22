@@ -38,7 +38,7 @@ bool shouldLogCoopDiagnostic() {
     static std::atomic<uint64_t> last{0};
     const uint64_t now = GetTickCount64();
     uint64_t previous = last.load(std::memory_order_relaxed);
-    while (now >= previous + 1500) {
+    while (now >= previous + 30000) {
         if (last.compare_exchange_weak(previous, now, std::memory_order_relaxed))
             return true;
     }
@@ -910,10 +910,6 @@ bool GameFiles::readCoopWorldPlayers(const ERMapState &mapState, ERCoopWorldPlay
     }
 
     players = next;
-    if (shouldLogCoopDiagnostic())
-        util::nativeLog("coop-player world read ok: capacity=%u occupied=%u other=%u world-samples=%u local-area=%u\n",
-                        capacity, occupiedEntries, otherEntries, next.count,
-                        static_cast<unsigned>(next.localRawBlockId >> 24));
     return true;
 }
 
