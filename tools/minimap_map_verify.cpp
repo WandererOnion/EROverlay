@@ -158,8 +158,8 @@ int main() {
         return 26; // The 20 Hz cache must avoid another full ChrSet read on the next 60 Hz tick.
 
     // Explicitly hostile roles are red; known friendly and unknown roles stay blue.
-    for (int32_t type : {ER_COOP_CHR_TYPE_DUELIST, ER_COOP_CHR_TYPE_BLOODY_FINGER,
-                         ER_COOP_CHR_TYPE_RECUSANT, ER_COOP_CHR_TYPE_FESTERING_BLOODY_FINGER}) {
+    for (int32_t type : std::array<int32_t, 4>{ER_COOP_CHR_TYPE_DUELIST, ER_COOP_CHR_TYPE_BLOODY_FINGER,
+                                               ER_COOP_CHR_TYPE_RECUSANT, ER_COOP_CHR_TYPE_FESTERING_BLOODY_FINGER}) {
         coopWorld.players[0].chrType = type;
         ++state.generation;
         data.update();
@@ -167,7 +167,7 @@ int main() {
         if (role.size() != 1 || !role[0].hostile)
             return 27;
     }
-    for (int32_t type : {ER_COOP_CHR_TYPE_WHITE_PHANTOM, ER_COOP_CHR_TYPE_BLUE_PHANTOM, -1, 99}) {
+    for (int32_t type : std::array<int32_t, 4>{ER_COOP_CHR_TYPE_WHITE_PHANTOM, ER_COOP_CHR_TYPE_BLUE_PHANTOM, -1, 99}) {
         coopWorld.players[0].chrType = type;
         ++state.generation;
         data.update();
