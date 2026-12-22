@@ -8,6 +8,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <cstdio>
+
 EROverlayAPI *api;
 
 int init(EROverlayAPI *erOverlayAPI) {
@@ -25,8 +27,26 @@ int init(EROverlayAPI *erOverlayAPI) {
 }
 
 void update() {
+    static uint64_t lastSlowLog = 0;
+    const uint64_t resourcesStarted = GetTickCount64();
     er::minimap::gResources.update();
+    const uint64_t resourcesElapsed = GetTickCount64() - resourcesStarted;
+
+    const uint64_t dataStarted = GetTickCount64();
     er::minimap::gData.update();
+    const uint64_t dataElapsed = GetTickCount64() - dataStarted;
+
+    const uint64_t now = GetTickCount64();
+    if ((resourcesElapsed >= 100 || dataElapsed >= 100) && now >= lastSlowLog + 5000 &&
+        er::minimap::nativeApi && er::minimap::nativeApi->log) {
+        char message[160]{};
+        std::snprintf(message, sizeof(message),
+                      "[Minimap] slow update: resources=%llu ms data=%llu ms",
+                      static_cast<unsigned long long>(resourcesElapsed),
+                      static_cast<unsigned long long>(dataElapsed));
+        er::minimap::nativeApi->log(message);
+        lastSlowLog = now;
+    }
 }
 
 static er::minimap::Renderer *renderer = nullptr;

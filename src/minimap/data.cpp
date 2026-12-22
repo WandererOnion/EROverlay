@@ -292,19 +292,6 @@ bool hiddenByGame() {
 }
 
 void Data::update() {
-    struct SlowUpdateProfiler {
-        uint64_t started = GetTickCount64();
-        ~SlowUpdateProfiler() {
-            const uint64_t elapsed = GetTickCount64() - started;
-            if (elapsed >= 100) {
-                char message[96]{};
-                std::snprintf(message, sizeof(message), "[Minimap] slow update: %llu ms",
-                              static_cast<unsigned long long>(elapsed));
-                logCoopUpdate(message);
-            }
-        }
-    };
-    [[maybe_unused]] SlowUpdateProfiler profiler;
     MapSnapshot next;
     const bool showOthers = showOthers_.load(std::memory_order_relaxed);
     const bool showCoopPlayers = showCoopPlayers_.load(std::memory_order_relaxed);
