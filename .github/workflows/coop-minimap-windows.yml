@@ -22,9 +22,17 @@ jobs:
       - name: Build all targets
         run: cmake --build build --config Release --clean-first --parallel
 
-      - name: Run UI_SCENE and minimap offline checks
+      - name: Build UI_SCENE and minimap offline checks
         shell: cmd
         run: tools\build_ui_scene_checks.bat
+
+      - name: Execute standalone offline verifiers
+        shell: cmd
+        run: |
+          build\ui-scene\signature_verify.exe || exit /b 1
+          build\ui-scene\plugin_thread_verify.exe || exit /b 1
+          build\ui-scene\minimap_map_verify.exe || exit /b 1
+          build\ui-scene\minimap_visibility_verify.exe || exit /b 1
 
       - name: Upload test DLLs and configs
         uses: actions/upload-artifact@v4
